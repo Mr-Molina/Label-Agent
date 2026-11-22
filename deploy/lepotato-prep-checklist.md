@@ -81,30 +81,30 @@ Ensure `System clock synchronized: yes` and `NTP service: active`.
 ---
 
 ### Step 4: Populate Secrets & Isolated Environment Files
-Keep secrets isolated per service: `/etc/label-agent/label-agent.env` (`0600`) serves `label-agent.service` only, while `/etc/snipeit-mcp.env` (`0600`) serves `snipeit-mcp.service` only so `GEMINI_API_KEY` is never exposed to the MCP sidecar:
+Keep secrets isolated per service: `/etc/label-agent/label-agent.env` (`0600`) serves `label-agent.service` only (including `SNIPEIT_BASE_URL` and `SNIPEIT_API_KEY` for `SnipeItClient` label printing alongside `GEMINI_API_KEY` and `LABEL_AGENT_USB_DEVICE`), while `/etc/snipeit-mcp.env` (`0600`) serves `snipeit-mcp.service` only so `GEMINI_API_KEY` is never exposed to the MCP sidecar. Pre-create both files with `0600` permissions before `sudo tee` so there is zero `0644` window:
 
 ```bash
-sudo install -m 0750 -o console-admin -g console-admin -d /etc/label-agent
+sudo install -d -m 0750 -o root -g console-admin /etc/label-agent && sudo install -m 0600 -o console-admin -g console-admin /dev/null /etc/label-agent/label-agent.env
 sudo tee /etc/label-agent/label-agent.env >/dev/null <<'EOF'
 GEMINI_API_KEY=<redacted-gemini-api-key>
+SNIPEIT_BASE_URL=https://inventory.molinadeveloping.com
+SNIPEIT_API_KEY=<redacted-snipeit-api-key>
+LABEL_AGENT_USB_DEVICE=/dev/bt320-printer
 
 # Optional Enence RCSP / button mapping overrides (uncomment if overriding compiled defaults)
 # LABEL_AGENT_RCSP_KEY_HEX=
 # LABEL_AGENT_ENENCE_INIT_HEX=
 # LABEL_AGENT_ENENCE_BTN_MAP=
 EOF
-sudo chown console-admin:console-admin /etc/label-agent/label-agent.env
-sudo chmod 0600 /etc/label-agent/label-agent.env
 
+sudo install -m 0600 -o console-admin -g console-admin /dev/null /etc/snipeit-mcp.env
 sudo tee /etc/snipeit-mcp.env >/dev/null <<'EOF'
 SNIPEIT_URL=https://inventory.molinadeveloping.com
-SNIPEIT_API_KEY=<token>
+SNIPEIT_API_KEY=<redacted-snipeit-api-key>
 MCP_HOST=127.0.0.1
 MCP_PORT=8000
 MCP_ENABLE_LOGISTICS=true
 EOF
-sudo chown console-admin:console-admin /etc/snipeit-mcp.env
-sudo chmod 0600 /etc/snipeit-mcp.env
 ```
 
 ---
@@ -175,7 +175,7 @@ On the development workstation (`console-admin@workstation`):
    # Start BlueZ with the UGREEN BT6.0 Adapter attached, then set Trusted=true cleanly
    # (Alternatively, update Trusted=true inside [General] via Python configparser while bluetooth.service is stopped)
    sudo systemctl start bluetooth.service bluealsa.service
-   bluetoothctl trust 84:82:51:0D:10:0A
+   sudo bluetoothctl trust 84:82:51:0D:10:0A
    bluetoothctl info 84:82:51:0D:10:0A
    ```
    Confirm `Trusted: yes` and `Paired: yes` (and `Connected: yes` when the Enence is powered on).
