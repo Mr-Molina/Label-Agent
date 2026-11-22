@@ -1,6 +1,8 @@
 //! Voice command capture abstractions and natural-language intent parser
 //! for Label-Agent.
 
+pub mod alsa_pipe;
+pub mod audio_dsp;
 pub mod capture;
 pub mod error;
 pub mod parser;
@@ -10,6 +12,16 @@ pub mod safer_plus;
 pub mod stt_client;
 pub mod vad;
 
+pub use crate::alsa_pipe::AlsaPipeEndpoint;
+pub use crate::alsa_pipe::AudioEndpoint;
+pub use crate::alsa_pipe::CAPTURE_SAMPLE_RATE_HZ;
+pub use crate::alsa_pipe::DEFAULT_APLAY_BIN;
+pub use crate::alsa_pipe::DEFAULT_ARECORD_BIN;
+pub use crate::alsa_pipe::PLAYBACK_SAMPLE_RATE_HZ;
+pub use crate::audio_dsp::apply_gain_s16le;
+pub use crate::audio_dsp::resample_s16le;
+pub use crate::audio_dsp::synthesize_earcon_pcm;
+pub use crate::audio_dsp::EarconKind;
 pub use crate::capture::{PcmConfig, StaticUtteranceQueue, UtteranceSource};
 pub use crate::error::VoiceError;
 pub use crate::parser::parse_spoken_command;
