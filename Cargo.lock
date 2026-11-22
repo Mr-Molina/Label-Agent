@@ -250,7 +250,9 @@ dependencies = [
 name = "label-voice"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "label-core",
+ "libc",
  "serde_json",
  "thiserror",
  "ureq",

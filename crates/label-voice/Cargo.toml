@@ -9,7 +9,9 @@ repository.workspace = true
 description = "Voice command capture abstractions and intent parser for Label-Agent"
 
 [dependencies]
+getrandom = { workspace = true }
 label-core = { workspace = true }
+libc = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ureq = { workspace = true }

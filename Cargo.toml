@@ -29,6 +29,8 @@ thiserror = "2.0"
 ureq = { version = "2.10", features = ["json"] }
 qrcode = { version = "0.14", default-features = false }
 lexopt = "0.3"
+libc = "0.2"
+getrandom = "0.2"
 
 [workspace.lints.rust]
 missing_docs = "warn"

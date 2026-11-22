@@ -11,6 +11,9 @@ use lexopt::Parser;
 /// Default local HTTP control/health listen address.
 pub(crate) const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8090";
 
+/// Default duration in seconds for `--enence-probe` frame capture.
+pub(crate) const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 30;
+
 /// Runtime options parsed from command-line arguments.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +34,10 @@ pub(crate) struct CliOptions {
     pub(crate) listen_addr: String,
     /// Whether to run continuously in background daemon mode.
     pub(crate) daemon_mode: bool,
+    /// Optional Bluetooth MAC address to run `RcspAuth` + RCSP live probe.
+    pub(crate) enence_probe: Option<String>,
+    /// Capture timeout in seconds for `--enence-probe`.
+    pub(crate) probe_timeout_secs: u64,
     /// Whether `--help` was requested on the CLI.
     pub(crate) show_help: bool,
 }
@@ -59,6 +66,8 @@ impl Default for CliOptions {
             inventory_base_url,
             listen_addr,
             daemon_mode: false,
+            enence_probe: None,
+            probe_timeout_secs: DEFAULT_PROBE_TIMEOUT_SECS,
             show_help: false,
         }
     }
@@ -70,15 +79,23 @@ pub(crate) fn help_banner() -> &'static str {
     "Autonomous appliance daemon for label printing.\n\n\
     Usage: label-agent [OPTIONS]\n\n\
     Options:\n  \
-      -c, --command <CMD>       Spoken or text command to execute\n  \
-          --dry-run             Simulate without sending print job to hardware\n  \
-          --spool-dir <DIR>     Directory for temporary render artifacts\n  \
-      -p, --printer <QUEUE>     Destination CUPS printer queue name\n  \
-      -d, --device <PATH>       USB character device (/dev/bt320-printer)\n  \
-          --inventory-url <URL> Base URL for Snipe-IT inventory API\n  \
-          --listen <IP:PORT>    HTTP control/health listen address\n  \
-          --daemon              Run continuously in background daemon mode\n  \
-      -h, --help                Display this help banner\n"
+      -c, --command <CMD>             Spoken or text command to execute\n  \
+          --dry-run                   Simulate without sending print job to hardware\n  \
+          --spool-dir <DIR>           Directory for temporary render artifacts\n  \
+      -p, --printer <QUEUE>           Destination CUPS printer queue name\n  \
+      -d, --device <PATH>             USB character device (/dev/bt320-printer)\n  \
+          --inventory-url <URL>       Base URL for Snipe-IT inventory API\n  \
+          --listen <IP:PORT>          HTTP control/health listen address\n  \
+          --daemon                    Run continuously in background daemon mode\n  \
+          --enence-probe <MAC>        Probe MUAMA Enence RFCOMM ch2 + RcspAuth\n  \
+          --probe-timeout-secs <N>    Seconds to read post-auth frames (default 30)\n  \
+      -h, --help                      Display this help banner\n"
+}
+
+fn next_utf8_value(parser: &mut Parser) -> Result<String, String> {
+    let val = parser.value().map_err(|e| e.to_string())?;
+    val.into_string()
+        .map_err(|os| format!("invalid UTF-8 argument: {}", os.to_string_lossy()))
 }
 
 /// Parses CLI arguments into [`CliOptions`].
@@ -92,52 +109,41 @@ pub(crate) fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
             Arg::Short('c') | Arg::Long("command") => {
-                let val = parser.value().map_err(|e| e.to_string())?;
-                let text = val
-                    .into_string()
-                    .map_err(|os| format!("invalid UTF-8 argument: {}", os.to_string_lossy()))?;
-                options.command = Some(text);
+                options.command = Some(next_utf8_value(&mut parser)?);
             }
             Arg::Long("dry-run") => {
                 options.print_mode = PrintMode::DryRun;
             }
             Arg::Long("spool-dir") => {
-                let val = parser.value().map_err(|e| e.to_string())?;
-                let path = val
-                    .into_string()
-                    .map_err(|os| format!("invalid UTF-8 argument: {}", os.to_string_lossy()))?;
-                options.spool_dir = PathBuf::from(path);
+                options.spool_dir = PathBuf::from(next_utf8_value(&mut parser)?);
             }
             Arg::Short('p') | Arg::Long("printer") => {
-                let val = parser.value().map_err(|e| e.to_string())?;
-                let queue = val
-                    .into_string()
-                    .map_err(|os| format!("invalid UTF-8 argument: {}", os.to_string_lossy()))?;
-                options.printer_queue = queue;
+                options.printer_queue = next_utf8_value(&mut parser)?;
             }
             Arg::Short('d') | Arg::Long("device") => {
-                let val = parser.value().map_err(|e| e.to_string())?;
-                let dev = val
-                    .into_string()
-                    .map_err(|os| format!("invalid UTF-8 argument: {}", os.to_string_lossy()))?;
-                options.usb_device = PathBuf::from(dev);
+                options.usb_device = PathBuf::from(next_utf8_value(&mut parser)?);
             }
             Arg::Long("inventory-url") => {
-                let val = parser.value().map_err(|e| e.to_string())?;
-                let url = val
-                    .into_string()
-                    .map_err(|os| format!("invalid UTF-8 argument: {}", os.to_string_lossy()))?;
-                options.inventory_base_url = url;
+                options.inventory_base_url = next_utf8_value(&mut parser)?;
             }
             Arg::Long("listen") => {
-                let val = parser.value().map_err(|e| e.to_string())?;
-                let addr = val
-                    .into_string()
-                    .map_err(|os| format!("invalid UTF-8 argument: {}", os.to_string_lossy()))?;
-                options.listen_addr = addr;
+                options.listen_addr = next_utf8_value(&mut parser)?;
             }
             Arg::Long("daemon") => {
                 options.daemon_mode = true;
+            }
+            Arg::Long("enence-probe") => {
+                options.enence_probe = Some(next_utf8_value(&mut parser)?);
+            }
+            Arg::Long("probe-timeout-secs") => {
+                let raw = next_utf8_value(&mut parser)?;
+                let secs: u64 = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --probe-timeout-secs '{raw}': {e}"))?;
+                if secs == 0 {
+                    return Err("--probe-timeout-secs must be >= 1".to_owned());
+                }
+                options.probe_timeout_secs = secs;
             }
             Arg::Short('h') | Arg::Long("help") => {
                 options.show_help = true;
@@ -163,6 +169,8 @@ mod tests {
         assert_eq!(opts.printer_queue, "BT320_Printer");
         assert_eq!(opts.inventory_base_url, DEFAULT_INVENTORY_URL);
         assert!(!opts.daemon_mode);
+        assert_eq!(opts.enence_probe, None);
+        assert_eq!(opts.probe_timeout_secs, DEFAULT_PROBE_TIMEOUT_SECS);
         assert!(!opts.show_help);
     }
 
@@ -194,6 +202,10 @@ mod tests {
             "--listen".to_owned(),
             "127.0.0.1:9090".to_owned(),
             "--daemon".to_owned(),
+            "--enence-probe".to_owned(),
+            "84:82:51:0D:10:0A".to_owned(),
+            "--probe-timeout-secs".to_owned(),
+            "5".to_owned(),
         ];
         let opts = parse_cli_args(&args).expect("should parse all long flags");
         assert_eq!(opts.command.as_deref(), Some("what is inside box BOX-042"));
@@ -206,6 +218,8 @@ mod tests {
         );
         assert_eq!(opts.listen_addr, "127.0.0.1:9090");
         assert!(opts.daemon_mode);
+        assert_eq!(opts.enence_probe.as_deref(), Some("84:82:51:0D:10:0A"));
+        assert_eq!(opts.probe_timeout_secs, 5);
     }
 
     #[test]
@@ -217,9 +231,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_flag() {
+    fn rejects_unknown_flag_and_zero_probe_timeout() {
         let args = vec!["--unknown-flag".to_owned()];
-        let result = parse_cli_args(&args);
-        assert!(result.is_err());
+        assert!(parse_cli_args(&args).is_err());
+
+        let zero_timeout = vec![
+            "--enence-probe".to_owned(),
+            "84:82:51:0D:10:0A".to_owned(),
+            "--probe-timeout-secs".to_owned(),
+            "0".to_owned(),
+        ];
+        assert!(parse_cli_args(&zero_timeout).is_err());
     }
 }

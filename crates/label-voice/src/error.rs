@@ -30,6 +30,20 @@ pub enum VoiceError {
         /// Detailed failure message from the audio subsystem.
         message: String,
     },
+
+    /// Bluetooth `RcspAuth` or RCSP protocol handshake/framing error.
+    #[error("bluetooth protocol failure: {message}")]
+    BluetoothProtocol {
+        /// Detailed protocol or challenge mismatch description.
+        message: String,
+    },
+
+    /// Bluetooth RFCOMM transport or socket error.
+    #[error("bluetooth transport failure: {message}")]
+    BluetoothTransport {
+        /// Detailed socket or connection failure message.
+        message: String,
+    },
 }
 
 #[cfg(test)]

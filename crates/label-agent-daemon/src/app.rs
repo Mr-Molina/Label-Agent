@@ -5,12 +5,15 @@
 //! BT320 TSPL2 / PDF / ODT / LBX rendering, physical `/dev/bt320-printer`
 //! (`/dev/usb/lp0`) and CUPS spooling, and an HTTP health/control listener.
 
+use std::io::ErrorKind;
 use std::io::Read as _;
 use std::io::Write as _;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
 
 use label_core::BoxLabelSpec;
 use label_core::LabelFormat;
@@ -36,7 +39,16 @@ use label_render::compile_dymo_pdf;
 use label_render::compile_lbx_label;
 use label_render::compile_odt_label;
 use label_render::SpoolManager;
+use label_voice::connect_rfcomm_channel;
 use label_voice::parse_spoken_command;
+use label_voice::rcsp::format_hex;
+use label_voice::rcsp::generate_host_rand;
+use label_voice::rfcomm_linux::set_rfcomm_timeouts;
+use label_voice::run_rcsp_mutual_auth;
+use label_voice::BluetoothMac;
+use label_voice::EnenceButtonEvent;
+use label_voice::RcspFrame;
+use label_voice::RcspStreamDecoder;
 
 use crate::cli::help_banner;
 use crate::cli::parse_cli_args;
@@ -436,6 +448,90 @@ fn extract_command_field(input: &str) -> Option<String> {
     Some(rest[..end_quote].to_owned())
 }
 
+/// Formats a decoded [`EnenceButtonEvent`] for `--enence-probe` output.
+#[must_use]
+fn format_probe_event(event: &EnenceButtonEvent) -> String {
+    match event {
+        EnenceButtonEvent::Unknown(frame) => format!("Unknown({})", format_rcsp_frame(frame)),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Formats an [`RcspFrame`] with flag, opcode, and payload hex.
+#[must_use]
+fn format_rcsp_frame(frame: &RcspFrame) -> String {
+    format!(
+        "flag=0x{:02x} opcode=0x{:02x} payload={}",
+        frame.flag(),
+        frame.opcode(),
+        format_hex(frame.payload())
+    )
+}
+
+/// Connects to an Enence device over RFCOMM Channel 2, runs `JieLi` `RcspAuth`,
+/// and prints every incoming post-auth RCSP frame for `timeout`.
+fn run_enence_probe(mac_str: &str, timeout: Duration) -> Result<String, String> {
+    let mac: BluetoothMac = mac_str
+        .parse()
+        .map_err(|err| format!("Invalid Bluetooth MAC '{mac_str}': {err}"))?;
+    let mut decoder = RcspStreamDecoder::from_env()
+        .map_err(|err| format!("Invalid button mapping configuration: {err}"))?;
+    let host_rand = generate_host_rand().map_err(|err| err.to_string())?;
+    let auth_timeout = Duration::from_secs(timeout.as_secs().clamp(3, 10));
+
+    println!("[enence-probe] Connecting RFCOMM channel 2 to {mac}...");
+    let mut stream = connect_rfcomm_channel(mac, 2, auth_timeout)
+        .map_err(|err| format!("Enence probe connect failed: {err}"))?;
+    println!("[enence-probe] Connected RFCOMM channel 2; starting RcspAuth...");
+
+    run_rcsp_mutual_auth(&mut stream, host_rand)
+        .map_err(|err| format!("Enence probe RcspAuth failed: {err}"))?;
+    println!(
+        "[enence-probe] RcspAuth mutual handshake PASSED; listening for {}s...",
+        timeout.as_secs()
+    );
+
+    set_rfcomm_timeouts(&stream, Duration::from_millis(250))
+        .map_err(|err| format!("Enence probe timeout setup failed: {err}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0_u8; 256];
+    let mut frame_count: usize = 0;
+
+    while Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                println!("[enence-probe] Peer closed RFCOMM stream.");
+                break;
+            }
+            Ok(n) => {
+                println!("[enence-probe] raw rx ({n} B): {}", format_hex(&buf[..n]));
+                let events = decoder.push_bytes(&buf[..n]);
+                for event in events {
+                    frame_count += 1;
+                    println!(
+                        "[enence-probe] frame #{frame_count}: {}",
+                        format_probe_event(&event)
+                    );
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(err) => {
+                return Err(format!("Enence probe read error: {err}"));
+            }
+        }
+    }
+
+    Ok(format!(
+        "Enence probe complete for {mac}: {frame_count} frame(s) captured in {}s.",
+        timeout.as_secs()
+    ))
+}
+
 /// Primary CLI application driver. Parses arguments and executes the requested
 /// operation or launches the daemon HTTP listener.
 ///
@@ -449,7 +545,9 @@ pub(crate) fn run_from_args(args: &[String]) -> Result<String, String> {
         return Ok(help_banner().to_string());
     }
 
-    if let Some(ref utterance) = opts.command {
+    if let Some(ref mac_str) = opts.enence_probe {
+        run_enence_probe(mac_str, Duration::from_secs(opts.probe_timeout_secs))
+    } else if let Some(ref utterance) = opts.command {
         dispatch_utterance_with_opts(&opts, utterance)
     } else if opts.daemon_mode {
         let _ = std::fs::create_dir_all(&opts.spool_dir);
