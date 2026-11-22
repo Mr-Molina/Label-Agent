@@ -70,7 +70,7 @@ use crate::cli::parse_cli_args;
 use crate::cli::CliOptions;
 
 const RFCOMM_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
-const RFCOMM_POLL_TIMEOUT: Duration = Duration::from_millis(20);
+const RFCOMM_POLL_TIMEOUT: Duration = Duration::from_millis(5);
 const RFCOMM_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 const MCP_HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -463,19 +463,20 @@ pub(crate) fn build_healthz_json(opts: &CliOptions, status: &SharedClerkStatus) 
     let usb_path = resolve_usb_device_path(&opts.usb_device);
     let usb_present = usb_path.exists();
     let clerk = status.snapshot();
-    format!(
-        "{{\"status\":\"ok\",\"service\":\"label-agent\",\
-        \"board\":\"aml-s905x-cc\",\"inventory_url\":\"{}\",\
-        \"label_geometry\":\"59x102mm\",\"printer_protocol\":\"TSPL2\",\
-        \"usb_device\":\"{}\",\"usb_connected\":{},\
-        \"enence_connected\":{},\"mcp_healthy\":{},\"live_session_warm\":{}}}\n",
-        opts.inventory_base_url,
-        usb_path.display(),
-        usb_present,
-        clerk.enence_connected(),
-        clerk.mcp_healthy(),
-        clerk.live_session_warm()
-    )
+    let payload = serde_json::json!({
+        "status": "ok",
+        "service": "label-agent",
+        "board": "aml-s905x-cc",
+        "inventory_url": opts.inventory_base_url,
+        "label_geometry": "59x102mm",
+        "printer_protocol": "TSPL2",
+        "usb_device": usb_path.display().to_string(),
+        "usb_connected": usb_present,
+        "enence_connected": clerk.enence_connected(),
+        "mcp_healthy": clerk.mcp_healthy(),
+        "live_session_warm": clerk.live_session_warm(),
+    });
+    format!("{payload}\n")
 }
 
 /// Handles a single incoming HTTP connection on the daemon control socket.
@@ -712,17 +713,14 @@ fn spawn_enence_clerk_thread(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
-    let (repo, use_location_qr_url) = match snipeit_key {
+    let repo = match snipeit_key {
         Some(token) => {
             let cfg =
                 InventoryConfig::new(&opts.inventory_base_url, &token, Duration::from_secs(10))
                     .map_err(|err| format!("Inventory config error: {err}"))?;
-            (DaemonRepository::SnipeIt(SnipeItClient::new(cfg)), true)
+            DaemonRepository::SnipeIt(SnipeItClient::new(cfg))
         }
-        None => (
-            DaemonRepository::Demo(DemoInventoryRepository::new()),
-            false,
-        ),
+        None => DaemonRepository::Demo(DemoInventoryRepository::new()),
     };
 
     let usb_path = resolve_usb_device_path(&opts.usb_device);
@@ -742,7 +740,6 @@ fn spawn_enence_clerk_thread(
         live_model: opts.live_model.clone(),
         printer_queue: opts.printer_queue.clone(),
         inventory_base_url: opts.inventory_base_url.clone(),
-        use_location_qr_url,
         idle_timeout: Duration::from_secs(opts.idle_timeout_secs),
         ..ClerkConfig::default()
     };
@@ -787,6 +784,7 @@ fn run_enence_clerk_loop<R: InventoryRepository, P: PrintTransport>(
     status: &SharedClerkStatus,
 ) {
     loop {
+        coordinator.check_idle_timeout(Instant::now());
         coordinator.refresh_mcp_health();
         let mut stream =
             match connect_enence_rfcomm(mac, RFCOMM_CONNECT_TIMEOUT, handshake, "[enence-clerk]") {
@@ -794,6 +792,7 @@ fn run_enence_clerk_loop<R: InventoryRepository, P: PrintTransport>(
                 Err(err) => {
                     eprintln!("[enence-clerk] {err}; retrying...");
                     status.mark_enence_connected(false);
+                    coordinator.check_idle_timeout(Instant::now());
                     thread::sleep(RFCOMM_RECONNECT_BACKOFF);
                     continue;
                 }
@@ -802,6 +801,7 @@ fn run_enence_clerk_loop<R: InventoryRepository, P: PrintTransport>(
         if let Err(err) = set_rfcomm_timeouts(&stream, RFCOMM_POLL_TIMEOUT) {
             eprintln!("[enence-clerk] timeout config error: {err}");
             status.mark_enence_connected(false);
+            coordinator.check_idle_timeout(Instant::now());
             thread::sleep(RFCOMM_RECONNECT_BACKOFF);
             continue;
         }
@@ -838,7 +838,7 @@ fn run_enence_clerk_loop<R: InventoryRepository, P: PrintTransport>(
                 }
             }
 
-            if let Err(err) = coordinator.step(Duration::from_millis(10), Instant::now()) {
+            if let Err(err) = coordinator.step(Duration::from_millis(2), Instant::now()) {
                 eprintln!("[enence-clerk] coordinator step error: {err}");
             }
 
@@ -849,6 +849,7 @@ fn run_enence_clerk_loop<R: InventoryRepository, P: PrintTransport>(
         }
 
         coordinator.on_bluetooth_disconnected(Instant::now());
+        coordinator.check_idle_timeout(Instant::now());
         thread::sleep(RFCOMM_RECONNECT_BACKOFF);
     }
 }
@@ -1031,6 +1032,19 @@ mod tests {
         assert_eq!(parsed["enence_connected"], true);
         assert_eq!(parsed["mcp_healthy"], false);
         assert_eq!(parsed["live_session_warm"], true);
+    }
+
+    #[test]
+    fn test_healthz_escapes_json_strings() {
+        let opts = CliOptions {
+            inventory_base_url: "https://inv.example.test/path?q=\"quoted\"\\slash".to_owned(),
+            ..CliOptions::default()
+        };
+        let shared = SharedClerkStatus::default();
+        let raw = build_healthz_json(&opts, &shared);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid escaped json");
+        assert_eq!(parsed["inventory_url"], opts.inventory_base_url);
+        assert!(raw.ends_with('\n'));
     }
 
     struct ZeroByteStep2Stream {

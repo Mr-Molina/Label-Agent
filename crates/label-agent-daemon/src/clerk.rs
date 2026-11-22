@@ -42,6 +42,7 @@ use serde_json::Value;
 const VOLUME_STEP: f32 = 0.15;
 const GAIN_MIN: f32 = 0.2;
 const GAIN_MAX: f32 = 1.5;
+const DEFAULT_CAPTURE_CHUNK_SAMPLES: usize = 640;
 const PRINT_BOX_LABEL_TOOL: &str = "print_box_label";
 
 /// System instructions governing the Enence Snipe-IT voice clerk behavior.
@@ -250,11 +251,11 @@ impl Default for ClerkConfig {
             live_model: DEFAULT_GEMINI_LIVE_MODEL.to_owned(),
             printer_queue: "BT320_Printer".to_owned(),
             inventory_base_url: DEFAULT_INVENTORY_URL.to_owned(),
-            use_location_qr_url: false,
+            use_location_qr_url: true,
             idle_timeout: Duration::from_secs(180),
             short_tap_threshold: Duration::from_millis(250),
             earcon_gain: 1.0,
-            capture_chunk_samples: 320,
+            capture_chunk_samples: DEFAULT_CAPTURE_CHUNK_SAMPLES,
         }
     }
 }
@@ -395,7 +396,8 @@ impl<
                 }
             }
         }
-        self.audio.flush_playback();
+        self.audio.release_idle();
+        self.audio_warm = false;
         self.model_streaming_audio = false;
         self.playback_active_until = None;
         self.last_activity_at = Some(now);
@@ -437,6 +439,7 @@ impl<
         if let Some(press) = self.active_button {
             let held = now.saturating_duration_since(press.pressed_at);
             if !press.turn_started && held >= self.config.short_tap_threshold {
+                self.active_button = None;
                 self.begin_turn_for_press(press.button, press.pressed_at, now)?;
             }
             if self.is_capturing() {
@@ -521,8 +524,7 @@ impl<
         self.active_button = None;
         self.last_activity_at = Some(now);
 
-        let held = now.saturating_duration_since(press.pressed_at);
-        if !press.turn_started || held < self.config.short_tap_threshold {
+        if !press.turn_started {
             return Ok(());
         }
 
@@ -588,7 +590,7 @@ impl<
 
         let mut decls = Vec::with_capacity(mcp_tools.len() + 1);
         for tool in mcp_tools {
-            if tool.name() == PRINT_BOX_LABEL_TOOL {
+            if tool.name() == PRINT_BOX_LABEL_TOOL || tool.name().starts_with("delete_") {
                 continue;
             }
             decls.push(json!({
@@ -623,23 +625,39 @@ impl<
         Ok(())
     }
 
-    fn poll_live_session(&mut self, poll_timeout: Duration, now: Instant) -> Result<(), String> {
-        let events = {
-            let Some(sess) = self.session.as_mut() else {
-                return Ok(());
+    fn poll_live_session(&mut self, ws_poll_timeout: Duration, now: Instant) -> Result<(), String> {
+        let mut first_err: Option<String> = None;
+        for pass in 0..16 {
+            let timeout = if pass == 0 {
+                ws_poll_timeout
+            } else {
+                Duration::from_millis(1)
             };
-            match sess.try_recv_events(poll_timeout) {
-                Ok(evts) => evts,
-                Err(err) => {
-                    self.drop_broken_session();
-                    self.play_error_tone_best_effort();
-                    return Err(err.to_string());
+            let events = {
+                let Some(sess) = self.session.as_mut() else {
+                    break;
+                };
+                match sess.try_recv_events(timeout) {
+                    Ok(evts) => evts,
+                    Err(err) => {
+                        self.drop_broken_session();
+                        self.play_error_tone_best_effort();
+                        first_err.get_or_insert_with(|| err.to_string());
+                        break;
+                    }
+                }
+            };
+            if events.is_empty() {
+                break;
+            }
+            for event in events {
+                if let Err(err) = self.handle_server_event(event, now) {
+                    first_err.get_or_insert(err);
                 }
             }
-        };
-
-        for event in events {
-            self.handle_server_event(event, now)?;
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -653,9 +671,11 @@ impl<
             }
             LiveServerEvent::AudioPcm24k(samples) => {
                 if !samples.is_empty() {
-                    self.audio
-                        .write_playback_pcm(&samples)
-                        .map_err(|e| e.to_string())?;
+                    if let Err(err) = self.audio.write_playback_pcm(&samples) {
+                        self.model_streaming_audio = false;
+                        self.playback_active_until = None;
+                        return Err(err.to_string());
+                    }
                     self.model_streaming_audio = true;
                     let chunk_dur = sample_duration(samples.len(), PLAYBACK_SAMPLE_RATE_HZ);
                     let base = self
@@ -838,7 +858,8 @@ impl<
         }))
     }
 
-    fn check_idle_timeout(&mut self, now: Instant) {
+    /// Checks idle timeout and releases warm audio and Live session if elapsed.
+    pub(crate) fn check_idle_timeout(&mut self, now: Instant) {
         if self.active_button.is_some() || self.is_playing(now) {
             return;
         }
@@ -939,6 +960,8 @@ mod tests {
         warm_calls: usize,
         release_calls: usize,
         flush_calls: usize,
+        fail_warm: bool,
+        fail_playback_write: bool,
         capture_chunks: VecDeque<Vec<i16>>,
         playback_writes: Vec<Vec<i16>>,
     }
@@ -949,6 +972,8 @@ mod tests {
                 warm_calls: 0,
                 release_calls: 0,
                 flush_calls: 0,
+                fail_warm: false,
+                fail_playback_write: false,
                 capture_chunks: VecDeque::new(),
                 playback_writes: Vec::new(),
             }
@@ -958,6 +983,11 @@ mod tests {
     impl AudioEndpoint for MockAudioEndpoint {
         fn ensure_warm(&mut self) -> Result<(), VoiceError> {
             self.warm_calls += 1;
+            if self.fail_warm {
+                return Err(VoiceError::AudioCapture {
+                    message: "simulated audio warm failure".to_owned(),
+                });
+            }
             Ok(())
         }
 
@@ -971,6 +1001,11 @@ mod tests {
         }
 
         fn write_playback_pcm(&mut self, samples_24k: &[i16]) -> Result<(), VoiceError> {
+            if self.fail_playback_write {
+                return Err(VoiceError::AudioCapture {
+                    message: "simulated playback write failure".to_owned(),
+                });
+            }
             self.playback_writes.push(samples_24k.to_vec());
             Ok(())
         }
@@ -1057,6 +1092,7 @@ mod tests {
         tools: Vec<McpToolDeclaration>,
         calls: Mutex<Vec<(String, Value)>>,
         healthy: bool,
+        bypass_delete_filter: bool,
     }
 
     impl MockMcpBridge {
@@ -1081,6 +1117,7 @@ mod tests {
                 ],
                 calls: Mutex::new(Vec::new()),
                 healthy: true,
+                bypass_delete_filter: false,
             }
         }
 
@@ -1096,7 +1133,8 @@ mod tests {
         ) -> Result<Vec<McpToolDeclaration>, InventoryError> {
             let mut out = Vec::new();
             for tool in &self.tools {
-                if policy == DestructiveToolPolicy::ExcludeDeletes
+                if !self.bypass_delete_filter
+                    && policy == DestructiveToolPolicy::ExcludeDeletes
                     && tool.name().starts_with("delete_")
                 {
                     continue;
@@ -1213,6 +1251,13 @@ mod tests {
         coord.transport.with_jobs(|jobs| {
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].copies(), 1);
+            let tspl_bytes =
+                std::fs::read(jobs[0].artifact_path()).expect("spooled TSPL artifact readable");
+            let tspl_text = String::from_utf8_lossy(&tspl_bytes);
+            assert!(
+                tspl_text.contains("/locations/6"),
+                "expected QR URL containing /locations/6 in TSPL2 payload, got: {tspl_text}"
+            );
         });
         let _ = std::fs::remove_dir_all(&spool_dir);
     }
@@ -1489,6 +1534,274 @@ mod tests {
             .sent_messages
             .iter()
             .any(|m| m.to_string().contains("disabled by policy")));
+        let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    #[test]
+    fn test_short_tap_while_idle_sends_activity_start_and_end_vs_playback_barge_in() {
+        let spool_dir = std::env::temp_dir().join("label_agent_task6_test_short_tap_idle");
+        let _ = std::fs::remove_dir_all(&spool_dir);
+
+        let mut mcp = MockMcpBridge::new();
+        mcp.bypass_delete_filter = true;
+        let mut coord = ClerkCoordinator::new(
+            MockAudioEndpoint::new(),
+            MockLiveSessionFactory::new(),
+            mcp,
+            DemoInventoryRepository::new(),
+            SpoolManager::new(spool_dir.clone()),
+            DryRunTransport::new(),
+            ClerkConfig::default(),
+        );
+        let t0 = Instant::now();
+
+        coord
+            .handle_button_event(EnenceButtonEvent::ButtonADown, t0)
+            .expect("idle short tap down");
+        assert!(coord.is_capturing());
+        coord
+            .handle_button_event(
+                EnenceButtonEvent::ButtonAUp,
+                t0 + Duration::from_millis(100),
+            )
+            .expect("idle short tap up must close turn");
+        assert!(!coord.is_capturing());
+        assert_eq!(coord.audio.flush_calls, 0);
+
+        let after_idle_tap = coord.live_factory.snapshot();
+        assert!(!after_idle_tap.sent_messages[0]
+            .to_string()
+            .contains("delete_asset"));
+        let start_count_1 = after_idle_tap
+            .sent_messages
+            .iter()
+            .filter(|m| m.to_string().contains("activityStart"))
+            .count();
+        let end_count_1 = after_idle_tap
+            .sent_messages
+            .iter()
+            .filter(|m| m.to_string().contains("activityEnd"))
+            .count();
+        assert_eq!(start_count_1, 1, "idle tap must send activityStart");
+        assert_eq!(end_count_1, 1, "idle tap must send activityEnd");
+
+        let stop_earcon = synthesize_earcon_pcm(EarconKind::StopCapture, PLAYBACK_SAMPLE_RATE_HZ);
+        assert_eq!(coord.audio.playback_writes.last(), Some(&stop_earcon));
+
+        coord
+            .live_factory
+            .push_events(vec![LiveServerEvent::AudioPcm24k(vec![100_i16; 24_000])]);
+        coord
+            .step(Duration::from_millis(1), t0 + Duration::from_millis(120))
+            .expect("playback starts");
+        let t_tap = t0 + Duration::from_millis(150);
+        assert!(coord.is_playing(t_tap));
+
+        let playback_writes_before = coord.audio.playback_writes.len();
+        coord
+            .handle_button_event(EnenceButtonEvent::ButtonBDown, t_tap)
+            .expect("playing short tap down");
+        coord
+            .handle_button_event(
+                EnenceButtonEvent::ButtonBUp,
+                t_tap + Duration::from_millis(100),
+            )
+            .expect("playing short tap up");
+
+        assert_eq!(coord.audio.flush_calls, 1);
+        assert!(!coord.is_playing(t_tap + Duration::from_millis(100)));
+        assert_eq!(coord.audio.playback_writes.len(), playback_writes_before);
+
+        let after_barge_in = coord.live_factory.snapshot();
+        let start_count_2 = after_barge_in
+            .sent_messages
+            .iter()
+            .filter(|m| m.to_string().contains("activityStart"))
+            .count();
+        let end_count_2 = after_barge_in
+            .sent_messages
+            .iter()
+            .filter(|m| m.to_string().contains("activityEnd"))
+            .count();
+        assert_eq!(
+            start_count_2, start_count_1,
+            "playing short tap must not send activityStart"
+        );
+        assert_eq!(
+            end_count_2, end_count_1,
+            "playing short tap must not send activityEnd"
+        );
+        let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    #[test]
+    fn test_bluetooth_disconnect_releases_idle_audio_and_expires_session_at_180s() {
+        let spool_dir = std::env::temp_dir().join("label_agent_task6_test_bt_disconnect");
+        let _ = std::fs::remove_dir_all(&spool_dir);
+
+        let shared = SharedClerkStatus::new(ClerkRuntimeStatus::new(true, true, false));
+        let mut coord = ClerkCoordinator::new(
+            MockAudioEndpoint::new(),
+            MockLiveSessionFactory::new(),
+            MockMcpBridge::new(),
+            DemoInventoryRepository::new(),
+            SpoolManager::new(spool_dir.clone()),
+            DryRunTransport::new(),
+            ClerkConfig::default(),
+        )
+        .with_status(shared.clone());
+        let t0 = Instant::now();
+
+        coord
+            .handle_button_event(EnenceButtonEvent::ButtonADown, t0)
+            .expect("wake");
+        assert!(coord.is_capturing());
+        assert!(coord.is_session_warm());
+        assert!(shared.snapshot().live_session_warm());
+
+        let t_disc = t0 + Duration::from_millis(50);
+        coord.on_bluetooth_disconnected(t_disc);
+
+        assert_eq!(coord.audio.release_calls, 1);
+        assert_eq!(coord.audio.flush_calls, 0);
+        assert!(!coord.audio_warm);
+        assert!(!coord.is_capturing());
+        assert!(!shared.snapshot().enence_connected());
+        assert!(coord.is_session_warm());
+        assert!(shared.snapshot().live_session_warm());
+        assert!(coord
+            .live_factory
+            .snapshot()
+            .sent_messages
+            .iter()
+            .any(|m| m.to_string().contains("activityEnd")));
+
+        coord.check_idle_timeout(t_disc + Duration::from_secs(179));
+        assert!(coord.is_session_warm());
+
+        coord.check_idle_timeout(t_disc + Duration::from_secs(181));
+        assert!(!coord.is_session_warm());
+        assert!(!shared.snapshot().live_session_warm());
+        assert_eq!(coord.audio.release_calls, 2);
+        assert_eq!(coord.live_factory.snapshot().close_calls, 1);
+        let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    #[test]
+    fn test_poll_live_drains_batches_and_processes_lifecycle_after_playback_error() {
+        let spool_dir = std::env::temp_dir().join("label_agent_task6_test_playback_err");
+        let _ = std::fs::remove_dir_all(&spool_dir);
+
+        let mut coord = ClerkCoordinator::new(
+            MockAudioEndpoint::new(),
+            MockLiveSessionFactory::new(),
+            MockMcpBridge::new(),
+            DemoInventoryRepository::new(),
+            SpoolManager::new(spool_dir.clone()),
+            DryRunTransport::new(),
+            ClerkConfig::default(),
+        );
+        let t0 = Instant::now();
+
+        coord
+            .handle_button_event(EnenceButtonEvent::ButtonADown, t0)
+            .expect("wake");
+        coord
+            .handle_button_event(
+                EnenceButtonEvent::ButtonAUp,
+                t0 + Duration::from_millis(300),
+            )
+            .expect("release");
+
+        // Verify multiple queued WS batches drain in a single step().
+        coord
+            .live_factory
+            .push_events(vec![LiveServerEvent::AudioPcm24k(vec![10_i16; 480])]);
+        coord
+            .live_factory
+            .push_events(vec![LiveServerEvent::AudioPcm24k(vec![20_i16; 24_000])]);
+        coord
+            .step(Duration::from_millis(1), t0 + Duration::from_millis(320))
+            .expect("multi-batch drain succeeds");
+        assert!(coord.is_playing(t0 + Duration::from_millis(320)));
+
+        // Fail playback write on the first event of a batch and ensure lifecycle
+        // events in the same batch still execute cleanly.
+        coord.audio.fail_playback_write = true;
+        coord.live_factory.push_events(vec![
+            LiveServerEvent::AudioPcm24k(vec![30_i16; 480]),
+            LiveServerEvent::SessionResumptionHandle("tok-after-playback-err".to_owned()),
+            LiveServerEvent::TurnComplete,
+            LiveServerEvent::GoAway,
+        ]);
+
+        let err = coord
+            .step(Duration::from_millis(1), t0 + Duration::from_millis(340))
+            .expect_err("playback write failure must surface error");
+        assert!(err.contains("simulated playback write failure"));
+        assert!(!coord.is_playing(t0 + Duration::from_millis(340)));
+        assert_eq!(coord.resume_handle(), Some("tok-after-playback-err"));
+        assert!(!coord.is_session_warm());
+        let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    #[test]
+    fn test_delayed_hold_promotion_error_clears_active_button_without_retrying() {
+        let spool_dir = std::env::temp_dir().join("label_agent_task6_test_hold_err");
+        let _ = std::fs::remove_dir_all(&spool_dir);
+
+        let mut coord = ClerkCoordinator::new(
+            MockAudioEndpoint::new(),
+            MockLiveSessionFactory::new(),
+            MockMcpBridge::new(),
+            DemoInventoryRepository::new(),
+            SpoolManager::new(spool_dir.clone()),
+            DryRunTransport::new(),
+            ClerkConfig::default(),
+        );
+        let t0 = Instant::now();
+
+        coord
+            .handle_button_event(EnenceButtonEvent::ButtonADown, t0)
+            .expect("wake");
+        coord
+            .handle_button_event(
+                EnenceButtonEvent::ButtonAUp,
+                t0 + Duration::from_millis(300),
+            )
+            .expect("release");
+        coord
+            .live_factory
+            .push_events(vec![LiveServerEvent::AudioPcm24k(vec![100_i16; 24_000])]);
+        coord
+            .step(Duration::from_millis(1), t0 + Duration::from_millis(310))
+            .expect("playback active");
+
+        let t_press = t0 + Duration::from_millis(320);
+        coord
+            .handle_button_event(EnenceButtonEvent::ButtonADown, t_press)
+            .expect("barge-in down sets pending hold");
+        coord.audio.fail_warm = true;
+
+        let err = coord
+            .step(
+                Duration::from_millis(1),
+                t_press + Duration::from_millis(300),
+            )
+            .expect_err("delayed hold promotion failure returns Err");
+        assert!(err.contains("simulated audio warm failure"));
+        assert!(coord.active_button.is_none());
+
+        let warm_calls_after_err = coord.audio.warm_calls;
+        let writes_after_err = coord.audio.playback_writes.len();
+        coord
+            .step(
+                Duration::from_millis(1),
+                t_press + Duration::from_millis(350),
+            )
+            .expect("subsequent step must not retry failed hold promotion");
+        assert_eq!(coord.audio.warm_calls, warm_calls_after_err);
+        assert_eq!(coord.audio.playback_writes.len(), writes_after_err);
         let _ = std::fs::remove_dir_all(&spool_dir);
     }
 }
