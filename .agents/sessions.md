@@ -2,6 +2,27 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block. When an agent wakes up, it reads the top entry. When it sleeps, it writes the top entry.
 
+## 2026-11-22 18:09 | Antigravity Orchestrator | [Label-Agent] Two-Button `MUAMA Enence` (`84:82:51:0D:10:0A`) + `Gemini 3.8 Live` + `snipeit-mcp` v2.0.0 Standalone Inventory & Label Clerk (`main` @ `0572ff30`, `sbc-lepotato` `10.0.0.68`)
+**Agent**: Antigravity Orchestrator & Subagent-Driven Development Swarm (Tasks 1–7 + Whole-Branch Final Review)
+**Host OS**: Linux (`x86_64` workstation cross-compiling `aarch64-unknown-linux-gnu` for `sbc-lepotato` / `10.0.0.68`)
+**Branch**: `main` (`0572ff30272f317861527b2e32a09206a1e8ebd9`, local fast-forward merge from `feat/enence-inventory-clerk`)
+**Working Tree**: Clean
+
+### Completed This Session
+- **Core Taxonomy & Snipe-IT Location QR URLs (`label-core`, `label-inventory`)** `[EXECUTED & VERIFIED]`:
+  - Relaxed `LocationPath::from_container_lineage` to accept `1..=6` nested Snipe-IT locations ending in `ContainerBox`, added `BoxLabelSpec::with_location_id` emitting `https://inventory.molinadeveloping.com/locations/<id>` QR URLs (stripping trailing `/api/v1`), fixed prefix-collision lookup in `find_location_by_code`, and added multi-page asset pagination (`limit=500`) in `list_assets_in_location`.
+- **JieLi `RcspAuth` (`E1`/`SAFER+`), RFCOMM Channel 2, ALSA SCO Pipe & Gemini 3.8 Live (`label-voice`)** `[EXECUTED & VERIFIED]`:
+  - Implemented pure-Rust Bluetooth Classic `E1` (`SAFER+`) verified against Core Spec Cases 1–4 and JieLi `AE00`, `O(N)` `RcspStreamDecoder` + `RcspHandshakeMode` (`LABEL_AGENT_RCSP_KEY_HEX`, `LABEL_AGENT_ENENCE_INIT_HEX`, `LABEL_AGENT_ENENCE_BTN_MAP`), `rfcomm_linux.rs` (`AF_BLUETOOTH`), `audio_dsp.rs` (`EarconKind` + `8/16/24 kHz` resampler), `alsa_pipe.rs` (`arecord`/`aplay` pipes), and `live_protocol.rs` / `live_client.rs` (`models/gemini-3.8-live` manual PTT WebSocket via `tungstenite` + `rustls` `ring` with secret redaction).
+- **Streamable HTTP `snipeit-mcp` Client & Two-Button `ClerkCoordinator` (`label-inventory`, `label-agent-daemon`)** `[EXECUTED & VERIFIED]`:
+  - Implemented `HttpMcpClient` (`127.0.0.1:8000/mcp`, `ExcludeDeletes` policy, Gemini schema sanitizer, automatic stale `Mcp-Session-Id` reset & retry) and `ClerkCoordinator` (Button A label intake/reprint with fresh live `print_box_label`, Button B inventory Q&A, `< 250 ms` playback barge-in, `180 s` idle SCO/WebSocket teardown, dynamic per-dispatch `BT320` USB detection, and graceful startup before `GEMINI_API_KEY` population).
+- **Autonomous Edge Provisioning on `sbc-lepotato` (`10.0.0.68`) & Local Merge to `main`** `[EXECUTED & VERIFIED]`:
+  - Passed `164/164` workspace tests, `0` Clippy warnings, `0` `google_rust_audit.py . --strict` issues, and Invariant 24 secret scan (`0` matches).
+  - Installed `bluez` (`5.82-1.1`) and `bluez-alsa-utils` (`4.3.1-3`, `bluealsa.service` `active`), preserved `.v1.bak` backups, deployed `aarch64` `snipeit-mcp` (`/opt/MCPServer/bin/snipeit-mcp`) + `label-agent` (`/usr/local/bin/label-agent`, `active`, `444 KiB` RAM, `:8090/healthz` `200 OK`), and migrated BlueZ bond `/var/lib/bluetooth/04:7F:0E:01:21:B3/84:82:51:0D:10:0A` (`[General] Trusted=true`).
+
+### Carry-Forward (Deferred by User `[SKIPPED / UNMODIFIED]`)
+1. **Populate API Keys on `10.0.0.68`**: Fill in `SNIPEIT_API_KEY` + `GEMINI_API_KEY` in `/etc/label-agent/label-agent.env` (`0600`) and `SNIPEIT_API_KEY` in `/etc/snipeit-mcp.env` (`0600`).
+2. **Physical USB Cutover on `10.0.0.68`**: Move `UGREEN BT6.0 Adapter` (`33fa:0012`, `04:7F:0E:01:21:B3`) from `pc-1` to `10.0.0.68`, power on `BT320` (`0fe6:811e`) + `MUAMA Enence`, restart `bluetooth.service bluealsa.service snipeit-mcp.service label-agent.service`, and verify Button B spoken Q&A + Button A `59 mm x 102 mm` `TSPL2` box label printing.
+
 ## 2026-11-10 11:07 | Antigravity Orchestrator | [pc-management] Architect, Implement & Verify `/home/console-admin/update.sh` v2.0.0 Universal Debian/Ubuntu Update & Audit Engine
 **Scope**: Completed end-to-end reconnaissance, architecture design, TDD mock harness (`34/34` assertions), 2-round `pro` security review (`11/11` findings remediated), and production installation of `/home/console-admin/update.sh` (`v2.0.0`, `89,291 B`, `0755`, `SHA-256: 9099033a...`) alongside immutable backup `/home/console-admin/update.sh.v1.bak` (`SHA-256: bb8f8b1d...`).
 ### Changes
