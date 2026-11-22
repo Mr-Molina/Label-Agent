@@ -44,11 +44,13 @@ use label_voice::parse_spoken_command;
 use label_voice::rcsp::format_hex;
 use label_voice::rcsp::generate_host_rand;
 use label_voice::rfcomm_linux::set_rfcomm_timeouts;
-use label_voice::run_rcsp_mutual_auth;
+use label_voice::run_rcsp_mutual_auth_with_key;
 use label_voice::BluetoothMac;
 use label_voice::EnenceButtonEvent;
 use label_voice::RcspFrame;
+use label_voice::RcspHandshakeMode;
 use label_voice::RcspStreamDecoder;
+use label_voice::VoiceError;
 
 use crate::cli::help_banner;
 use crate::cli::parse_cli_args;
@@ -460,12 +462,26 @@ fn format_probe_event(event: &EnenceButtonEvent) -> String {
 /// Formats an [`RcspFrame`] with flag, opcode, and payload hex.
 #[must_use]
 fn format_rcsp_frame(frame: &RcspFrame) -> String {
+    let mode_tag = if frame.is_translation_mode_notification() {
+        " [translation-mode]"
+    } else {
+        ""
+    };
     format!(
-        "flag=0x{:02x} opcode=0x{:02x} payload={}",
+        "flag=0x{:02x} opcode=0x{:02x} payload={}{mode_tag}",
         frame.flag(),
         frame.opcode(),
         format_hex(frame.payload())
     )
+}
+
+fn is_step2_zero_byte_timeout(err: &VoiceError) -> bool {
+    let msg = err.to_string();
+    msg.contains("step 2")
+        && msg.contains("0/17 bytes")
+        && (msg.contains("Resource temporarily unavailable")
+            || msg.contains("timed out")
+            || msg.contains("os error 11"))
 }
 
 /// Connects to an Enence device over RFCOMM Channel 2, runs `JieLi` `RcspAuth`,
@@ -476,20 +492,60 @@ fn run_enence_probe(mac_str: &str, timeout: Duration) -> Result<String, String> 
         .map_err(|err| format!("Invalid Bluetooth MAC '{mac_str}': {err}"))?;
     let mut decoder = RcspStreamDecoder::from_env()
         .map_err(|err| format!("Invalid button mapping configuration: {err}"))?;
-    let host_rand = generate_host_rand().map_err(|err| err.to_string())?;
+    let handshake = RcspHandshakeMode::from_env()
+        .map_err(|err| format!("Invalid RCSP handshake configuration: {err}"))?;
     let auth_timeout = Duration::from_secs(timeout.as_secs().clamp(3, 10));
 
     println!("[enence-probe] Connecting RFCOMM channel 2 to {mac}...");
     let mut stream = connect_rfcomm_channel(mac, 2, auth_timeout)
         .map_err(|err| format!("Enence probe connect failed: {err}"))?;
-    println!("[enence-probe] Connected RFCOMM channel 2; starting RcspAuth...");
+    println!("[enence-probe] Connected RFCOMM channel 2.");
 
-    run_rcsp_mutual_auth(&mut stream, host_rand)
-        .map_err(|err| format!("Enence probe RcspAuth failed: {err}"))?;
-    println!(
-        "[enence-probe] RcspAuth mutual handshake PASSED; listening for {}s...",
-        timeout.as_secs()
-    );
+    match handshake {
+        RcspHandshakeMode::MutualE1 { link_key, bdaddr } => {
+            let host_rand = generate_host_rand().map_err(|err| err.to_string())?;
+            println!("[enence-probe] Starting RcspAuth MutualE1...");
+            match run_rcsp_mutual_auth_with_key(&mut stream, host_rand, &link_key, &bdaddr) {
+                Ok(()) => {
+                    println!(
+                        "[enence-probe] RcspAuth mutual handshake PASSED; listening for {}s...",
+                        timeout.as_secs()
+                    );
+                }
+                Err(ref err) if is_step2_zero_byte_timeout(err) => {
+                    println!(
+                        "[enence-probe] stock RcspAuth unanswered; falling back to passive \
+                         RFCOMM listener — set LABEL_AGENT_RCSP_KEY_HEX or \
+                         LABEL_AGENT_ENENCE_INIT_HEX for vendor handshake"
+                    );
+                    drop(stream);
+                    std::thread::sleep(Duration::from_millis(1600));
+                    stream = connect_rfcomm_channel(mac, 2, auth_timeout).map_err(|reconn| {
+                        format!("Enence probe passive reconnect failed: {reconn}")
+                    })?;
+                }
+                Err(err) => return Err(format!("Enence probe RcspAuth failed: {err}")),
+            }
+        }
+        RcspHandshakeMode::CustomInit(init_bytes) => {
+            println!(
+                "[enence-probe] Sending custom init ({} B): {}",
+                init_bytes.len(),
+                format_hex(&init_bytes)
+            );
+            stream
+                .write_all(&init_bytes)
+                .and_then(|()| stream.flush())
+                .map_err(|err| format!("Enence probe custom init write failed: {err}"))?;
+        }
+        RcspHandshakeMode::Passive => {
+            println!(
+                "[enence-probe] Passive RFCOMM listener mode; listening for {}s...",
+                timeout.as_secs()
+            );
+        }
+        _ => return Err("unsupported RCSP handshake mode".to_owned()),
+    }
 
     set_rfcomm_timeouts(&stream, Duration::from_millis(250))
         .map_err(|err| format!("Enence probe timeout setup failed: {err}"))?;

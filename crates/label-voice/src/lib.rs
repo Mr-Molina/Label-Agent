@@ -14,8 +14,9 @@ pub use crate::capture::{PcmConfig, StaticUtteranceQueue, UtteranceSource};
 pub use crate::error::VoiceError;
 pub use crate::parser::parse_spoken_command;
 pub use crate::rcsp::{
-    run_rcsp_mutual_auth, EnenceButtonEvent, RcspFrame, RcspStreamDecoder, RCSP_AUTH_BDADDR,
-    RCSP_AUTH_KEY,
+    run_rcsp_mutual_auth, run_rcsp_mutual_auth_with_key, EnenceButtonEvent, RcspFrame,
+    RcspHandshakeMode, RcspStreamDecoder, CMD_RECEIVE_SPEECH_START, CMD_RECEIVE_SPEECH_STOP,
+    CMD_TRANSLATION_MODE, RCSP_AUTH_BDADDR, RCSP_AUTH_KEY,
 };
 pub use crate::rfcomm_linux::{connect_rfcomm_channel, BluetoothMac};
 pub use crate::safer_plus::bluetooth_e1;

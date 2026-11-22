@@ -117,8 +117,11 @@ fn run_safer_rounds(key: &[u8; 16], data: &[u8; 16], add_round1_to_round3: bool)
 
     for round in 0..8 {
         if add_round1_to_round3 && round == 2 {
-            for (slot, &r1) in state.iter_mut().zip(round1_input.iter()) {
-                *slot = slot.wrapping_add(r1);
+            for &idx in &XOR_FIRST_INDICES {
+                state[idx] ^= round1_input[idx];
+            }
+            for &idx in &ADD_FIRST_INDICES {
+                state[idx] = state[idx].wrapping_add(round1_input[idx]);
             }
         }
 
@@ -161,12 +164,20 @@ pub fn safer_plus_ar_prime(key: &[u8; 16], data: &[u8; 16]) -> [u8; 16] {
     run_safer_rounds(key, data, true)
 }
 
+/// `Bluetooth` Core Spec Vol 2, Part H, Section 3.1 `E1` key offset constants.
+const E1_OFFSET_C: [u8; 8] = [233, 229, 223, 193, 179, 167, 149, 131];
+
 /// Derives the Bluetooth `E1` offset key `K~` from `key`.
 fn derive_e1_offset_key(key: &[u8; 16]) -> [u8; 16] {
     let mut offset = [0_u8; 16];
-    for (idx, &byte) in key.iter().enumerate() {
-        let delta = if idx % 2 == 0 { 239_u8 } else { 173_u8 };
-        offset[idx] = byte.wrapping_add(delta);
+    for (idx, &c_val) in E1_OFFSET_C.iter().enumerate() {
+        if idx % 2 == 0 {
+            offset[idx] = key[idx].wrapping_add(c_val);
+            offset[idx + 8] = key[idx + 8] ^ c_val;
+        } else {
+            offset[idx] = key[idx] ^ c_val;
+            offset[idx + 8] = key[idx + 8].wrapping_add(c_val);
+        }
     }
     offset
 }
@@ -216,7 +227,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "blocked: requires Bluetooth Core Spec Vol 2 Part H 3.1 Offset(K) verification"]
     fn test_bluetooth_e1_spec_case2_vector() {
         let rand = [
             0xbc, 0x3f, 0x30, 0x68, 0x96, 0x47, 0xc8, 0xd7, 0xc5, 0xa0, 0x3c, 0xa8, 0x0a, 0x91,
@@ -230,6 +240,24 @@ mod tests {
         let expected = [
             0x8d, 0x52, 0x05, 0xc5, 0x3e, 0xd7, 0x5d, 0xf4, 0xab, 0xd9, 0xaf, 0x63, 0x8d, 0x14,
             0x4e, 0x94,
+        ];
+        assert_eq!(bluetooth_e1(&key, &rand, &bdaddr), expected);
+    }
+
+    #[test]
+    fn test_bluetooth_e1_jieli_ae00_vector() {
+        let key = [
+            0x06, 0x77, 0x5f, 0x87, 0x91, 0x8d, 0xd4, 0x23, 0x00, 0x5d, 0xf1, 0xd8, 0xcf, 0x0c,
+            0x14, 0x2b,
+        ];
+        let bdaddr = [0x11, 0x22, 0x33, 0x33, 0x22, 0x11];
+        let rand = [
+            0x4a, 0xec, 0x29, 0xcd, 0xba, 0xab, 0xf2, 0xfb, 0xe3, 0x46, 0x7c, 0xc2, 0x54, 0xf8,
+            0x1b, 0xe8,
+        ];
+        let expected = [
+            0xb3, 0x83, 0x3f, 0x20, 0x95, 0x34, 0xf7, 0x36, 0x81, 0xc0, 0xfe, 0xbe, 0xcb, 0x85,
+            0x46, 0x6d,
         ];
         assert_eq!(bluetooth_e1(&key, &rand, &bdaddr), expected);
     }

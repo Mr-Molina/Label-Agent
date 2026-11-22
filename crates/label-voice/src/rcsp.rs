@@ -23,10 +23,98 @@ pub const RCSP_AUTH_BDADDR: [u8; 6] = [0x11, 0x22, 0x33, 0x33, 0x22, 0x11];
 /// Environment variable overriding hex button mapping rules.
 pub const ENENCE_BTN_MAP_ENV: &str = "LABEL_AGENT_ENENCE_BTN_MAP";
 
+/// Environment variable overriding the 16-byte `RcspAuth` link key (32 hex).
+pub const RCSP_KEY_HEX_ENV: &str = "LABEL_AGENT_RCSP_KEY_HEX";
+
+/// Environment variable setting `"passive"` or custom hex init bytes.
+pub const ENENCE_INIT_HEX_ENV: &str = "LABEL_AGENT_ENENCE_INIT_HEX";
+
+/// `JieLi` RCSP opcode for speech capture start notification.
+pub const CMD_RECEIVE_SPEECH_START: u8 = 0x04;
+
+/// `JieLi` RCSP opcode for speech capture stop notification.
+pub const CMD_RECEIVE_SPEECH_STOP: u8 = 0x05;
+
+/// `JieLi` RCSP opcode for translation mode notification (`op=0x02`).
+pub const CMD_TRANSLATION_MODE: u8 = 0x34;
+
 const FRAME_MAGIC: [u8; 3] = [0xFE, 0xDC, 0xBA];
 const FRAME_END: u8 = 0xEF;
 const PASS_ACK: [u8; 5] = [0x02, b'p', b'a', b's', b's'];
 const MAX_FRAME_PAYLOAD: usize = 4096;
+
+/// RFCOMM handshake strategy for connecting to `JieLi` / Enence peers.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RcspHandshakeMode {
+    /// 6-step `RcspAuth` using `E1(link_key, rand, bdaddr)`.
+    MutualE1 {
+        /// 16-byte `SAFER+` link key.
+        link_key: [u8; 16],
+        /// 6-byte Bluetooth device address passed to `E1`.
+        bdaddr: [u8; 6],
+    },
+    /// Send raw vendor initialization bytes once after RFCOMM connect.
+    CustomInit(Vec<u8>),
+    /// Do not transmit handshake bytes; read incoming RFCOMM stream passively.
+    Passive,
+}
+
+impl RcspHandshakeMode {
+    /// Resolves handshake mode from `LABEL_AGENT_ENENCE_INIT_HEX` or
+    /// `LABEL_AGENT_RCSP_KEY_HEX`, defaulting to stock `MutualE1`.
+    ///
+    /// # Errors
+    /// Returns [`VoiceError::BluetoothProtocol`] if either env var is invalid.
+    pub fn from_env() -> Result<Self, VoiceError> {
+        let init_val = env::var(ENENCE_INIT_HEX_ENV).ok();
+        let key_val = env::var(RCSP_KEY_HEX_ENV).ok();
+        Self::from_env_values(init_val.as_deref(), key_val.as_deref())
+    }
+
+    /// Parses handshake mode from explicit optional environment string values.
+    ///
+    /// # Errors
+    /// Returns [`VoiceError::BluetoothProtocol`] if hex parsing fails.
+    pub fn from_env_values(
+        init_hex: Option<&str>,
+        rcsp_key_hex: Option<&str>,
+    ) -> Result<Self, VoiceError> {
+        if let Some(raw_init) = init_hex {
+            let trimmed = raw_init.trim();
+            if !trimmed.is_empty() {
+                if trimmed.eq_ignore_ascii_case("passive") {
+                    return Ok(Self::Passive);
+                }
+                let bytes = parse_hex_bytes(trimmed)?;
+                return Ok(Self::CustomInit(bytes));
+            }
+        }
+        if let Some(raw_key) = rcsp_key_hex {
+            let trimmed = raw_key.trim();
+            if !trimmed.is_empty() {
+                let bytes = parse_hex_bytes(trimmed)?;
+                let link_key: [u8; 16] =
+                    bytes
+                        .try_into()
+                        .map_err(|bad: Vec<u8>| VoiceError::BluetoothProtocol {
+                            message: format!(
+                                "{RCSP_KEY_HEX_ENV} must decode to 16 bytes (32 hex), got {}",
+                                bad.len()
+                            ),
+                        })?;
+                return Ok(Self::MutualE1 {
+                    link_key,
+                    bdaddr: RCSP_AUTH_BDADDR,
+                });
+            }
+        }
+        Ok(Self::MutualE1 {
+            link_key: RCSP_AUTH_KEY,
+            bdaddr: RCSP_AUTH_BDADDR,
+        })
+    }
+}
 
 /// Decoded RCSP frame (`FE DC BA flag opcode len_be16 payload EF`).
 #[non_exhaustive]
@@ -65,6 +153,13 @@ impl RcspFrame {
     pub fn payload(&self) -> &[u8] {
         &self.payload
     }
+
+    /// Returns `true` when this frame is `CMD_TRANSLATION_MODE` (`0x34`) with
+    /// `op=0x02` mode notification payload prefix.
+    #[must_use]
+    pub fn is_translation_mode_notification(&self) -> bool {
+        self.opcode == CMD_TRANSLATION_MODE && self.payload.first().copied() == Some(0x02)
+    }
 }
 
 /// Physical button events decoded from `JieLi` RCSP notifications.
@@ -92,6 +187,12 @@ struct ButtonPattern {
     flag: Option<u8>,
     opcode: u8,
     payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawPrefixRule {
+    prefix: Vec<u8>,
+    kind: ButtonKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +236,7 @@ impl ButtonKind {
 pub struct RcspStreamDecoder {
     buffer: Vec<u8>,
     mappings: HashMap<ButtonPattern, ButtonKind>,
+    raw_prefixes: Vec<RawPrefixRule>,
 }
 
 impl Default for RcspStreamDecoder {
@@ -150,6 +252,7 @@ impl RcspStreamDecoder {
         Self {
             buffer: Vec::new(),
             mappings: default_button_mappings(),
+            raw_prefixes: Vec::new(),
         }
     }
 
@@ -161,10 +264,7 @@ impl RcspStreamDecoder {
         let mut decoder = Self::new();
         if let Ok(spec) = env::var(ENENCE_BTN_MAP_ENV) {
             if !spec.trim().is_empty() {
-                let parsed = parse_button_map_spec(&spec)?;
-                for (pattern, kind) in parsed {
-                    decoder.mappings.insert(pattern, kind);
-                }
+                decoder.apply_mapping_spec(&spec)?;
             }
         }
         Ok(decoder)
@@ -177,12 +277,20 @@ impl RcspStreamDecoder {
     pub fn with_mapping_spec(spec: &str) -> Result<Self, VoiceError> {
         let mut decoder = Self::new();
         if !spec.trim().is_empty() {
-            let parsed = parse_button_map_spec(spec)?;
-            for (pattern, kind) in parsed {
-                decoder.mappings.insert(pattern, kind);
-            }
+            decoder.apply_mapping_spec(spec)?;
         }
         Ok(decoder)
+    }
+
+    fn apply_mapping_spec(&mut self, spec: &str) -> Result<(), VoiceError> {
+        let (frame_rules, raw_rules) = parse_button_map_spec(spec)?;
+        for (pattern, kind) in frame_rules {
+            self.mappings.insert(pattern, kind);
+        }
+        self.raw_prefixes.extend(raw_rules);
+        self.raw_prefixes
+            .sort_by(|a, b| b.prefix.len().cmp(&a.prefix.len()));
+        Ok(())
     }
 
     /// Classifies a single decoded [`RcspFrame`] into an [`EnenceButtonEvent`].
@@ -204,7 +312,11 @@ impl RcspStreamDecoder {
         if let Some(&kind) = self.mappings.get(&any_flag) {
             return kind.to_event();
         }
-        EnenceButtonEvent::Unknown(frame.clone())
+        match frame.opcode {
+            CMD_RECEIVE_SPEECH_START => EnenceButtonEvent::ButtonADown,
+            CMD_RECEIVE_SPEECH_STOP => EnenceButtonEvent::ButtonAUp,
+            _ => EnenceButtonEvent::Unknown(frame.clone()),
+        }
     }
 
     /// Pushes received stream bytes and returns all decoded button events.
@@ -212,47 +324,59 @@ impl RcspStreamDecoder {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
 
-        loop {
-            let Some(start) = find_magic_offset(&self.buffer) else {
-                let keep = self.buffer.len().min(2);
-                let drain_len = self.buffer.len().saturating_sub(keep);
-                self.buffer.drain(..drain_len);
-                break;
-            };
-            if start > 0 {
-                self.buffer.drain(..start);
+        while !self.buffer.is_empty() {
+            if self.buffer.starts_with(&FRAME_MAGIC) {
+                if self.buffer.len() < 8 {
+                    break;
+                }
+                let payload_len = usize::from(u16::from_be_bytes([self.buffer[5], self.buffer[6]]));
+                if payload_len <= MAX_FRAME_PAYLOAD {
+                    let total_len = 8 + payload_len;
+                    if self.buffer.len() < total_len {
+                        break;
+                    }
+                    if self.buffer[total_len - 1] == FRAME_END {
+                        let flag = self.buffer[3];
+                        let opcode = self.buffer[4];
+                        let payload = self.buffer[7..7 + payload_len].to_vec();
+                        self.buffer.drain(..total_len);
+                        let frame = RcspFrame::new(flag, opcode, payload);
+                        events.push(self.classify_frame(&frame));
+                        continue;
+                    }
+                }
             }
-            if self.buffer.len() < 8 {
-                break;
-            }
-            let payload_len = usize::from(u16::from_be_bytes([self.buffer[5], self.buffer[6]]));
-            if payload_len > MAX_FRAME_PAYLOAD {
-                self.buffer.drain(..1);
+
+            if let Some(rule) = self
+                .raw_prefixes
+                .iter()
+                .find(|r| !r.prefix.is_empty() && self.buffer.starts_with(&r.prefix))
+            {
+                let prefix_len = rule.prefix.len();
+                let event = rule.kind.to_event();
+                self.buffer.drain(..prefix_len);
+                events.push(event);
                 continue;
             }
-            let total_len = 8 + payload_len;
-            if self.buffer.len() < total_len {
+
+            if is_partial_magic(&self.buffer) || self.is_partial_raw_prefix() {
                 break;
             }
-            if self.buffer[total_len - 1] != FRAME_END {
-                self.buffer.drain(..1);
-                continue;
-            }
-            let flag = self.buffer[3];
-            let opcode = self.buffer[4];
-            let payload = self.buffer[7..7 + payload_len].to_vec();
-            self.buffer.drain(..total_len);
-            let frame = RcspFrame::new(flag, opcode, payload);
-            events.push(self.classify_frame(&frame));
+            self.buffer.drain(..1);
         }
 
         events
     }
+
+    fn is_partial_raw_prefix(&self) -> bool {
+        self.raw_prefixes.iter().any(|rule| {
+            self.buffer.len() < rule.prefix.len() && rule.prefix.starts_with(&self.buffer)
+        })
+    }
 }
 
-fn find_magic_offset(buf: &[u8]) -> Option<usize> {
-    buf.windows(FRAME_MAGIC.len())
-        .position(|window| window == FRAME_MAGIC)
+fn is_partial_magic(buf: &[u8]) -> bool {
+    buf.len() < FRAME_MAGIC.len() && FRAME_MAGIC.starts_with(buf)
 }
 
 fn default_button_mappings() -> HashMap<ButtonPattern, ButtonKind> {
@@ -278,8 +402,12 @@ fn default_button_mappings() -> HashMap<ButtonPattern, ButtonKind> {
     map
 }
 
-fn parse_button_map_spec(spec: &str) -> Result<Vec<(ButtonPattern, ButtonKind)>, VoiceError> {
-    let mut out = Vec::new();
+type ParsedMappings = (Vec<(ButtonPattern, ButtonKind)>, Vec<RawPrefixRule>);
+
+fn parse_button_map_spec(spec: &str) -> Result<ParsedMappings, VoiceError> {
+    let mut frame_rules = Vec::new();
+    let mut raw_rules = Vec::new();
+
     for item in spec.split(',') {
         let trimmed = item.trim();
         if trimmed.is_empty() {
@@ -296,27 +424,55 @@ fn parse_button_map_spec(spec: &str) -> Result<Vec<(ButtonPattern, ButtonKind)>,
             });
         };
         let parts: Vec<&str> = hex_part.split(':').collect();
-        let (flag, opcode_str, payload_str) = match parts.as_slice() {
-            [op, pay] => (None, *op, *pay),
-            [fl, op, pay] => (Some(parse_hex_u8(fl)?), *op, *pay),
+        match parts.as_slice() {
+            [raw_spec] => {
+                let prefix = parse_hex_bytes(raw_spec)?;
+                if prefix.is_empty() {
+                    return Err(VoiceError::BluetoothProtocol {
+                        message: format!("empty raw prefix in '{trimmed}'"),
+                    });
+                }
+                raw_rules.push(RawPrefixRule { prefix, kind });
+            }
+            [tag, raw_hex] if tag.trim().eq_ignore_ascii_case("raw") => {
+                let prefix = parse_hex_bytes(raw_hex)?;
+                if prefix.is_empty() {
+                    return Err(VoiceError::BluetoothProtocol {
+                        message: format!("empty raw prefix in '{trimmed}'"),
+                    });
+                }
+                raw_rules.push(RawPrefixRule { prefix, kind });
+            }
+            [op, pay] => {
+                frame_rules.push((
+                    ButtonPattern {
+                        flag: None,
+                        opcode: parse_hex_u8(op)?,
+                        payload: parse_hex_bytes(pay)?,
+                    },
+                    kind,
+                ));
+            }
+            [fl, op, pay] => {
+                frame_rules.push((
+                    ButtonPattern {
+                        flag: Some(parse_hex_u8(fl)?),
+                        opcode: parse_hex_u8(op)?,
+                        payload: parse_hex_bytes(pay)?,
+                    },
+                    kind,
+                ));
+            }
             _ => {
                 return Err(VoiceError::BluetoothProtocol {
-                    message: format!("invalid pattern '{hex_part}', expected OP:HEX or FL:OP:HEX"),
+                    message: format!(
+                        "invalid pattern '{hex_part}', expected OP:HEX, FL:OP:HEX, or RAW:HEX"
+                    ),
                 });
             }
-        };
-        let opcode = parse_hex_u8(opcode_str)?;
-        let payload = parse_hex_bytes(payload_str)?;
-        out.push((
-            ButtonPattern {
-                flag,
-                opcode,
-                payload,
-            },
-            kind,
-        ));
+        }
     }
-    Ok(out)
+    Ok((frame_rules, raw_rules))
 }
 
 fn parse_hex_u8(text: &str) -> Result<u8, VoiceError> {
@@ -376,13 +532,28 @@ pub fn generate_host_rand() -> Result<[u8; 16], VoiceError> {
     Ok(buf)
 }
 
-/// Executes the 6-step `JieLi` `RcspAuth` mutual challenge-response handshake.
+/// Executes the 6-step `JieLi` `RcspAuth` mutual challenge-response handshake
+/// using the stock `RCSP_AUTH_KEY` and `RCSP_AUTH_BDADDR`.
 ///
 /// # Errors
 /// Returns [`VoiceError`] if socket I/O or challenge verification fails.
 pub fn run_rcsp_mutual_auth<S: Read + Write>(
     stream: &mut S,
     host_rand: [u8; 16],
+) -> Result<(), VoiceError> {
+    run_rcsp_mutual_auth_with_key(stream, host_rand, &RCSP_AUTH_KEY, &RCSP_AUTH_BDADDR)
+}
+
+/// Executes the 6-step `JieLi` `RcspAuth` handshake with a custom `link_key`
+/// and `bdaddr`.
+///
+/// # Errors
+/// Returns [`VoiceError`] if socket I/O or challenge verification fails.
+pub fn run_rcsp_mutual_auth_with_key<S: Read + Write>(
+    stream: &mut S,
+    host_rand: [u8; 16],
+    link_key: &[u8; 16],
+    bdaddr: &[u8; 6],
 ) -> Result<(), VoiceError> {
     // Step 1: Host sends 0x00 || host_rand (17 B).
     let mut step1 = [0_u8; 17];
@@ -402,13 +573,13 @@ pub fn run_rcsp_mutual_auth<S: Read + Write>(
             ),
         });
     }
-    let expected = bluetooth_e1(&RCSP_AUTH_KEY, &host_rand, &RCSP_AUTH_BDADDR);
+    let expected = bluetooth_e1(link_key, &host_rand, bdaddr);
     if step2[1..17] != expected {
-        let ar_prime = safer_plus_ar_prime(&RCSP_AUTH_KEY, &host_rand);
-        let ar = safer_plus_ar(&RCSP_AUTH_KEY, &host_rand);
-        let mut rev_addr = RCSP_AUTH_BDADDR;
+        let ar_prime = safer_plus_ar_prime(link_key, &host_rand);
+        let ar = safer_plus_ar(link_key, &host_rand);
+        let mut rev_addr = *bdaddr;
         rev_addr.reverse();
-        let e1_rev = bluetooth_e1(&RCSP_AUTH_KEY, &host_rand, &rev_addr);
+        let e1_rev = bluetooth_e1(link_key, &host_rand, &rev_addr);
         return Err(VoiceError::BluetoothProtocol {
             message: format!(
                 "step 2 cipher mismatch: host_rand={}, got={}, expected_e1={}, \
@@ -442,7 +613,7 @@ pub fn run_rcsp_mutual_auth<S: Read + Write>(
     dev_rand.copy_from_slice(&step4[1..17]);
 
     // Step 5: Host replies 0x01 || E1(K, dev_rand, BDADDR) (17 B).
-    let ans = bluetooth_e1(&RCSP_AUTH_KEY, &dev_rand, &RCSP_AUTH_BDADDR);
+    let ans = bluetooth_e1(link_key, &dev_rand, bdaddr);
     let mut step5 = [0_u8; 17];
     step5[0] = 0x01;
     step5[1..17].copy_from_slice(&ans);
@@ -649,9 +820,11 @@ mod tests {
     }
 
     #[test]
-    fn test_rcsp_stream_decoder_configurable_hex_mapping() {
-        let dec = RcspStreamDecoder::with_mapping_spec("ButtonADown=C0:09:1122,ButtonBUp=0A:33")
-            .expect("mapping spec should parse");
+    fn test_rcsp_stream_decoder_speech_and_raw_prefix_mapping() {
+        let mut dec = RcspStreamDecoder::with_mapping_spec(
+            "ButtonADown=C0:09:1122,ButtonBUp=0A:33,VolumeUp=RAW:AA5501",
+        )
+        .expect("mapping spec should parse");
         assert_eq!(
             dec.classify_frame(&RcspFrame::new(0xC0, 0x09, vec![0x11, 0x22])),
             EnenceButtonEvent::ButtonADown
@@ -660,5 +833,52 @@ mod tests {
             dec.classify_frame(&RcspFrame::new(0x40, 0x0A, vec![0x33])),
             EnenceButtonEvent::ButtonBUp
         );
+        assert_eq!(
+            dec.classify_frame(&RcspFrame::new(0xC0, CMD_RECEIVE_SPEECH_START, vec![0x01])),
+            EnenceButtonEvent::ButtonADown
+        );
+        assert_eq!(
+            dec.classify_frame(&RcspFrame::new(0xC0, CMD_RECEIVE_SPEECH_STOP, vec![])),
+            EnenceButtonEvent::ButtonAUp
+        );
+        let mode_frame = RcspFrame::new(0x80, CMD_TRANSLATION_MODE, vec![0x02, 0x01]);
+        assert!(mode_frame.is_translation_mode_notification());
+        assert!(dec.push_bytes(&[0xAA, 0x55]).is_empty());
+        let events = dec.push_bytes(&[0x01, 0xFE, 0xDC, 0xBA, 0xC0, 0x05, 0x00, 0x00, 0xEF]);
+        assert_eq!(
+            events,
+            vec![EnenceButtonEvent::VolumeUp, EnenceButtonEvent::ButtonAUp]
+        );
+    }
+
+    #[test]
+    fn test_rcsp_handshake_mode_from_env_values() {
+        assert_eq!(
+            RcspHandshakeMode::from_env_values(None, None).expect("default mode"),
+            RcspHandshakeMode::MutualE1 {
+                link_key: RCSP_AUTH_KEY,
+                bdaddr: RCSP_AUTH_BDADDR
+            }
+        );
+        assert_eq!(
+            RcspHandshakeMode::from_env_values(Some("passive"), None).expect("passive mode"),
+            RcspHandshakeMode::Passive
+        );
+        assert_eq!(
+            RcspHandshakeMode::from_env_values(Some("fedcba01"), None).expect("custom init"),
+            RcspHandshakeMode::CustomInit(vec![0xFE, 0xDC, 0xBA, 0x01])
+        );
+        assert_eq!(
+            RcspHandshakeMode::from_env_values(None, Some("00112233445566778899aabbccddeeff"))
+                .expect("custom key"),
+            RcspHandshakeMode::MutualE1 {
+                link_key: [
+                    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+                    0xdd, 0xee, 0xff
+                ],
+                bdaddr: RCSP_AUTH_BDADDR
+            }
+        );
+        assert!(RcspHandshakeMode::from_env_values(None, Some("1234")).is_err());
     }
 }
