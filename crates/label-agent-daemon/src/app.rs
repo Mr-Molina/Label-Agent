@@ -206,18 +206,37 @@ impl InventoryRepository for DaemonRepository {
 }
 
 #[derive(Debug)]
-enum DaemonPrintTransport {
-    DryRun(DryRunTransport),
-    Usb(UsbLpTransport),
-    Cups(CupsTransport),
+struct DaemonPrintTransport {
+    print_mode: PrintMode,
+    usb_device: PathBuf,
+    printer_queue: String,
+    dry_run: DryRunTransport,
+}
+
+impl DaemonPrintTransport {
+    /// Creates a dynamic per-dispatch print transport.
+    #[must_use]
+    fn new(print_mode: PrintMode, usb_device: PathBuf, printer_queue: String) -> Self {
+        Self {
+            print_mode,
+            usb_device,
+            printer_queue,
+            dry_run: DryRunTransport::new(),
+        }
+    }
 }
 
 impl PrintTransport for DaemonPrintTransport {
     fn dispatch(&self, job: &PrintJob) -> Result<PrintReceipt, PrintError> {
-        match self {
-            Self::DryRun(t) => t.dispatch(job),
-            Self::Usb(t) => t.dispatch(job),
-            Self::Cups(t) => t.dispatch(job),
+        if self.print_mode == PrintMode::DryRun {
+            return self.dry_run.dispatch(job);
+        }
+        let usb_path = resolve_usb_device_path(&self.usb_device);
+        if usb_path.exists() {
+            UsbLpTransport::new(usb_path).dispatch(job)
+        } else {
+            CupsTransport::new(PathBuf::from("/usr/bin/lpr"), self.printer_queue.clone())
+                .dispatch(job)
         }
     }
 }
@@ -374,7 +393,6 @@ pub(crate) fn execute_spoken_command<R: InventoryRepository, T: PrintTransport>(
 /// Dispatches a single utterance using configured CLI options and environment.
 fn dispatch_utterance_with_opts(opts: &CliOptions, utterance: &str) -> Result<String, String> {
     let spooler = SpoolManager::new(opts.spool_dir.clone());
-    let usb_path = resolve_usb_device_path(&opts.usb_device);
     let api_key = std::env::var("SNIPEIT_API_KEY")
         .ok()
         .filter(|v| !v.trim().is_empty());
@@ -401,57 +419,37 @@ fn dispatch_utterance_with_opts(opts: &CliOptions, utterance: &str) -> Result<St
             )
             .map_err(|e| format!("Inventory config error: {e}"))?;
             let repo = SnipeItClient::new(cfg);
-            if usb_path.exists() {
-                let transport = UsbLpTransport::new(usb_path);
-                execute_spoken_command(
-                    utterance,
-                    &repo,
-                    &spooler,
-                    &transport,
-                    &opts.printer_queue,
-                    &opts.inventory_base_url,
-                    true,
-                )
-            } else {
-                let transport =
-                    CupsTransport::new(PathBuf::from("/usr/bin/lpr"), opts.printer_queue.clone());
-                execute_spoken_command(
-                    utterance,
-                    &repo,
-                    &spooler,
-                    &transport,
-                    &opts.printer_queue,
-                    &opts.inventory_base_url,
-                    true,
-                )
-            }
+            let transport = DaemonPrintTransport::new(
+                PrintMode::ExecutePrint,
+                opts.usb_device.clone(),
+                opts.printer_queue.clone(),
+            );
+            execute_spoken_command(
+                utterance,
+                &repo,
+                &spooler,
+                &transport,
+                &opts.printer_queue,
+                &opts.inventory_base_url,
+                true,
+            )
         }
         (PrintMode::ExecutePrint, None) => {
             let repo = DemoInventoryRepository::new();
-            if usb_path.exists() {
-                let transport = UsbLpTransport::new(usb_path);
-                execute_spoken_command(
-                    utterance,
-                    &repo,
-                    &spooler,
-                    &transport,
-                    &opts.printer_queue,
-                    &opts.inventory_base_url,
-                    false,
-                )
-            } else {
-                let transport =
-                    CupsTransport::new(PathBuf::from("/usr/bin/lpr"), opts.printer_queue.clone());
-                execute_spoken_command(
-                    utterance,
-                    &repo,
-                    &spooler,
-                    &transport,
-                    &opts.printer_queue,
-                    &opts.inventory_base_url,
-                    false,
-                )
-            }
+            let transport = DaemonPrintTransport::new(
+                PrintMode::ExecutePrint,
+                opts.usb_device.clone(),
+                opts.printer_queue.clone(),
+            );
+            execute_spoken_command(
+                utterance,
+                &repo,
+                &spooler,
+                &transport,
+                &opts.printer_queue,
+                &opts.inventory_base_url,
+                false,
+            )
         }
         _ => Err("unsupported variant".to_owned()),
     }
@@ -697,7 +695,17 @@ fn spawn_enence_clerk_thread(
     let mac: BluetoothMac = mac_str
         .parse()
         .map_err(|err| format!("Invalid --enence-mac '{mac_str}': {err}"))?;
-    let gemini_api_key = resolve_gemini_api_key()?;
+    let gemini_api_key = match resolve_gemini_api_key() {
+        Ok(key) => Some(key),
+        Err(_) => {
+            eprintln!(
+                "label-agent warning: GEMINI_API_KEY/STT_API_KEY not set; \
+                 HTTP /healthz and Enence RFCOMM active, Gemini Live wake will fail until \
+                 configured"
+            );
+            None
+        }
+    };
     let alsa_dev = opts
         .alsa_device
         .clone()
@@ -713,6 +721,7 @@ fn spawn_enence_clerk_thread(
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty());
+    let has_live_snipeit_key = snipeit_key.is_some();
     let repo = match snipeit_key {
         Some(token) => {
             let cfg =
@@ -723,23 +732,18 @@ fn spawn_enence_clerk_thread(
         None => DaemonRepository::Demo(DemoInventoryRepository::new()),
     };
 
-    let usb_path = resolve_usb_device_path(&opts.usb_device);
-    let transport = if opts.print_mode == PrintMode::DryRun {
-        DaemonPrintTransport::DryRun(DryRunTransport::new())
-    } else if usb_path.exists() {
-        DaemonPrintTransport::Usb(UsbLpTransport::new(usb_path))
-    } else {
-        DaemonPrintTransport::Cups(CupsTransport::new(
-            PathBuf::from("/usr/bin/lpr"),
-            opts.printer_queue.clone(),
-        ))
-    };
+    let transport = DaemonPrintTransport::new(
+        opts.print_mode,
+        opts.usb_device.clone(),
+        opts.printer_queue.clone(),
+    );
 
     let spooler = SpoolManager::new(opts.spool_dir.clone());
     let clerk_cfg = ClerkConfig {
         live_model: opts.live_model.clone(),
         printer_queue: opts.printer_queue.clone(),
         inventory_base_url: opts.inventory_base_url.clone(),
+        use_location_qr_url: has_live_snipeit_key,
         idle_timeout: Duration::from_secs(opts.idle_timeout_secs),
         ..ClerkConfig::default()
     };
@@ -1109,5 +1113,44 @@ mod tests {
         )
         .expect_err("EOF step 2 must error");
         assert!(is_step2_unanswered(&eof_err));
+    }
+
+    #[test]
+    fn test_daemon_print_transport_resolves_usb_device_dynamically_after_construction() {
+        let base_dir =
+            std::env::temp_dir().join(format!("label_agent_dyn_usb_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).expect("create test dir");
+
+        let usb_sink = base_dir.join("mock_bt320_usb_lp");
+        let artifact_path = base_dir.join("BOX-042.tspl");
+        let payload = b"SIZE 59 mm,102 mm\r\nCLS\r\nPRINT 1,1\r\n";
+        std::fs::write(&artifact_path, payload).expect("write tspl artifact");
+
+        // Construct transport BEFORE the USB device file exists on disk.
+        assert!(!usb_sink.exists());
+        let transport = DaemonPrintTransport::new(
+            PrintMode::ExecutePrint,
+            usb_sink.clone(),
+            "nonexistent-cups-queue".to_owned(),
+        );
+
+        // Hot-plug the mock USB device file AFTER transport construction.
+        std::fs::write(&usb_sink, b"").expect("create mock usb sink");
+        let job = PrintJob::new("BT320_Printer", artifact_path, LabelFormat::Bt320Tspl, 1)
+            .expect("valid print job");
+
+        let receipt = transport
+            .dispatch(&job)
+            .expect("dynamic USB dispatch should succeed after device appears");
+        assert!(
+            receipt.job_id().starts_with("usblp-"),
+            "expected usblp- receipt, got {}",
+            receipt.job_id()
+        );
+        let written = std::fs::read(&usb_sink).expect("read mock usb sink");
+        assert_eq!(written.as_slice(), payload);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

@@ -176,7 +176,7 @@ On the development workstation (`console-admin@workstation`):
    # (Alternatively, update Trusted=true inside [General] via Python configparser while bluetooth.service is stopped)
    sudo systemctl start bluetooth.service bluealsa.service
    sudo bluetoothctl trust 84:82:51:0D:10:0A
-   bluetoothctl info 84:82:51:0D:10:0A
+   sudo bluetoothctl info 84:82:51:0D:10:0A
    ```
    Confirm `Trusted: yes` and `Paired: yes` (and `Connected: yes` when the Enence is powered on).
 

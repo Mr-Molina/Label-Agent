@@ -104,10 +104,35 @@ impl TungsteniteLiveSession {
         }
         ensure_rustls_ring_provider();
         let (socket, _) = tungstenite::connect(ws_url).map_err(|err| VoiceError::AudioCapture {
-            message: format!("Gemini Live WebSocket connect failed: {err}"),
+            message: format!(
+                "Gemini Live WebSocket connect failed: {}",
+                redact_ws_url_secrets(&err.to_string())
+            ),
         })?;
         Ok(Self { socket })
     }
+}
+
+/// Redacts any `key=<secret>` query parameter values from WebSocket error text.
+#[must_use]
+fn redact_ws_url_secrets(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(idx) = rest.find("key=") {
+        out.push_str(&rest[..idx]);
+        let after_eq = &rest[idx + 4..];
+        let secret_len = after_eq
+            .find(|c: char| c == '&' || c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(after_eq.len());
+        if secret_len == 0 {
+            out.push_str("key=");
+        } else {
+            out.push_str("key=[REDACTED]");
+        }
+        rest = &after_eq[secret_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn set_socket_read_timeout(
@@ -185,6 +210,25 @@ mod tests {
     fn test_connect_validation_rejects_empty_inputs() {
         assert!(TungsteniteLiveSession::connect("   ").is_err());
         assert!(TungsteniteLiveSession::connect_url("").is_err());
+    }
+
+    #[test]
+    fn test_connect_url_error_redacts_key_query_secret() {
+        assert_eq!(
+            redact_ws_url_secrets(
+                "request failed for wss://example.com/ws?key=super-secret-123&alt=json"
+            ),
+            "request failed for wss://example.com/ws?key=[REDACTED]&alt=json"
+        );
+        let err = TungsteniteLiveSession::connect_url(
+            "not a valid ws url://host/ws?key=super-secret-123",
+        )
+        .expect_err("malformed URL must fail");
+        let display = err.to_string();
+        assert!(
+            !display.contains("super-secret-123"),
+            "VoiceError leaked key secret: {display}"
+        );
     }
 
     #[test]

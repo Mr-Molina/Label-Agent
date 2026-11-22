@@ -283,13 +283,43 @@ impl HttpMcpClient {
         &self,
         f: impl FnOnce(Option<&str>) -> R,
     ) -> Result<R, InventoryError> {
+        self.with_session_state(|state| f(state.session_id.as_deref()))
+    }
+
+    /// Runs a read-only closure against the cached [`SessionState`].
+    fn with_session_state<R>(
+        &self,
+        f: impl FnOnce(&SessionState) -> R,
+    ) -> Result<R, InventoryError> {
         let guard = self
             .session
             .lock()
             .map_err(|_| InventoryError::HttpTransport {
                 message: "MCP session mutex poisoned".to_owned(),
             })?;
-        Ok(f(guard.session_id.as_deref()))
+        Ok(f(&guard))
+    }
+
+    /// Runs a mutable closure against the cached [`SessionState`].
+    fn with_mut_session_state<R>(
+        &self,
+        f: impl FnOnce(&mut SessionState) -> R,
+    ) -> Result<R, InventoryError> {
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| InventoryError::HttpTransport {
+                message: "MCP session mutex poisoned".to_owned(),
+            })?;
+        Ok(f(&mut guard))
+    }
+
+    /// Clears the cached MCP initialization flag and `Mcp-Session-Id`.
+    fn reset_session(&self) -> Result<(), InventoryError> {
+        self.with_mut_session_state(|state| {
+            state.initialized = false;
+            state.session_id = None;
+        })
     }
 
     /// Explicitly runs the MCP `initialize` and `notifications/initialized`
@@ -300,13 +330,9 @@ impl HttpMcpClient {
     /// Returns [`InventoryError`] if the handshake HTTP request or JSON-RPC
     /// negotiation fails.
     pub fn initialize(&self) -> Result<(), InventoryError> {
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| InventoryError::HttpTransport {
-                message: "MCP session mutex poisoned".to_owned(),
-            })?;
-        if guard.initialized {
+        let (already_initialized, cached_sid) =
+            self.with_session_state(|state| (state.initialized, state.session_id.clone()))?;
+        if already_initialized {
             return Ok(());
         }
 
@@ -326,7 +352,7 @@ impl HttpMcpClient {
         });
 
         let (init_resp, captured_sid) =
-            self.post_jsonrpc(&init_payload, guard.session_id.as_deref(), true)?;
+            self.post_jsonrpc(&init_payload, cached_sid.as_deref(), true)?;
         let resp_val = init_resp.ok_or_else(|| InventoryError::Deserialization {
             message: "MCP initialize returned empty response".to_owned(),
         })?;
@@ -336,15 +362,18 @@ impl HttpMcpClient {
             });
         }
 
-        let active_sid = captured_sid.or_else(|| guard.session_id.clone());
+        let active_sid = captured_sid.or(cached_sid);
         let notif_payload = serde_json::json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
         let (_, notif_sid) = self.post_jsonrpc(&notif_payload, active_sid.as_deref(), false)?;
 
-        guard.session_id = notif_sid.or(active_sid);
-        guard.initialized = true;
+        let final_sid = notif_sid.or(active_sid);
+        self.with_mut_session_state(|state| {
+            state.session_id = final_sid;
+            state.initialized = true;
+        })?;
         Ok(())
     }
 
@@ -353,14 +382,14 @@ impl HttpMcpClient {
         self.next_request_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Posts a JSON-RPC payload to the MCP endpoint and decodes JSON or SSE
-    /// responses, returning the parsed payload and any `Mcp-Session-Id` header.
-    fn post_jsonrpc(
+    /// Posts a JSON-RPC payload, preserving HTTP status on error so callers can
+    /// detect stale `Mcp-Session-Id` values (`400` or `404`).
+    fn post_jsonrpc_with_status(
         &self,
         payload: &Value,
         session_id: Option<&str>,
         expect_body: bool,
-    ) -> Result<(Option<Value>, Option<String>), InventoryError> {
+    ) -> Result<JsonRpcOutcome, JsonRpcCallError> {
         let mut req = self
             .agent
             .post(&self.endpoint_url)
@@ -381,41 +410,91 @@ impl HttpMcpClient {
                     .header("Content-Type")
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let body = resp
-                    .into_string()
-                    .map_err(|err| InventoryError::Deserialization {
+                let body = resp.into_string().map_err(|err| {
+                    JsonRpcCallError::from(InventoryError::Deserialization {
                         message: err.to_string(),
-                    })?;
+                    })
+                })?;
 
                 if body.trim().is_empty() {
                     if expect_body {
-                        return Err(InventoryError::Deserialization {
+                        return Err(JsonRpcCallError::from(InventoryError::Deserialization {
                             message: "empty MCP response body".to_owned(),
-                        });
+                        }));
                     }
-                    return Ok((None, new_sid));
+                    return Ok(JsonRpcOutcome {
+                        payload: None,
+                        session_id: new_sid,
+                    });
                 }
 
                 let parsed = if content_type.contains("text/event-stream") {
-                    parse_sse_jsonrpc(&body)?
+                    parse_sse_jsonrpc(&body).map_err(JsonRpcCallError::from)?
                 } else {
                     serde_json::from_str::<Value>(&body).map_err(|err| {
-                        InventoryError::Deserialization {
+                        JsonRpcCallError::from(InventoryError::Deserialization {
                             message: err.to_string(),
-                        }
+                        })
                     })?
                 };
 
-                check_jsonrpc_error(&parsed)?;
-                Ok((Some(parsed), new_sid))
+                check_jsonrpc_error(&parsed).map_err(JsonRpcCallError::from)?;
+                Ok(JsonRpcOutcome {
+                    payload: Some(parsed),
+                    session_id: new_sid,
+                })
             }
             Err(ureq::Error::Status(status, resp)) => {
                 let detail = resp.into_string().unwrap_or_default();
-                Err(map_mcp_http_status(status, &self.endpoint_url, &detail))
+                Err(JsonRpcCallError {
+                    status: Some(status),
+                    error: map_mcp_http_status(status, &self.endpoint_url, &detail),
+                })
             }
-            Err(ureq::Error::Transport(err)) => Err(InventoryError::HttpTransport {
-                message: err.to_string(),
-            }),
+            Err(ureq::Error::Transport(err)) => {
+                Err(JsonRpcCallError::from(InventoryError::HttpTransport {
+                    message: err.to_string(),
+                }))
+            }
+        }
+    }
+
+    /// Posts a JSON-RPC payload to the MCP endpoint and decodes JSON or SSE
+    /// responses, returning the parsed payload and any `Mcp-Session-Id` header.
+    fn post_jsonrpc(
+        &self,
+        payload: &Value,
+        session_id: Option<&str>,
+        expect_body: bool,
+    ) -> Result<(Option<Value>, Option<String>), InventoryError> {
+        self.post_jsonrpc_with_status(payload, session_id, expect_body)
+            .map(|out| (out.payload, out.session_id))
+            .map_err(|failure| failure.error)
+    }
+
+    /// Posts an initialized JSON-RPC request and retries once after
+    /// re-initializing if an active `Mcp-Session-Id` receives HTTP 400 or 404.
+    fn post_jsonrpc_with_session_retry(
+        &self,
+        build_payload: impl Fn(u64) -> Value,
+        expect_body: bool,
+    ) -> Result<(Option<Value>, Option<String>), InventoryError> {
+        self.initialize()?;
+        let session_id = self.cached_session_id()?;
+        let payload = build_payload(self.next_id());
+        match self.post_jsonrpc_with_status(&payload, session_id.as_deref(), expect_body) {
+            Ok(out) => Ok((out.payload, out.session_id)),
+            Err(JsonRpcCallError {
+                status: Some(400 | 404),
+                ..
+            }) if session_id.is_some() => {
+                self.reset_session()?;
+                self.initialize()?;
+                let fresh_sid = self.cached_session_id()?;
+                let retry_payload = build_payload(self.next_id());
+                self.post_jsonrpc(&retry_payload, fresh_sid.as_deref(), expect_body)
+            }
+            Err(failure) => Err(failure.error),
         }
     }
 
@@ -426,30 +505,49 @@ impl HttpMcpClient {
     }
 }
 
+struct JsonRpcOutcome {
+    payload: Option<Value>,
+    session_id: Option<String>,
+}
+
+struct JsonRpcCallError {
+    status: Option<u16>,
+    error: InventoryError,
+}
+
+impl From<InventoryError> for JsonRpcCallError {
+    fn from(error: InventoryError) -> Self {
+        Self {
+            status: None,
+            error,
+        }
+    }
+}
+
 impl McpBridge for HttpMcpClient {
     fn list_gemini_tools(
         &self,
         policy: DestructiveToolPolicy,
     ) -> Result<Vec<McpToolDeclaration>, InventoryError> {
-        self.initialize()?;
-        let session_id = self.cached_session_id()?;
         let mut declarations = Vec::new();
         let mut cursor: Option<String> = None;
 
         for _ in 0..MAX_TOOL_LIST_PAGES {
-            let req_id = self.next_id();
             let params = match &cursor {
                 Some(token) => serde_json::json!({ "cursor": token }),
                 None => serde_json::json!({}),
             };
-            let payload = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "tools/list",
-                "params": params,
-            });
-
-            let (resp_opt, _) = self.post_jsonrpc(&payload, session_id.as_deref(), true)?;
+            let (resp_opt, _) = self.post_jsonrpc_with_session_retry(
+                |req_id| {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "method": "tools/list",
+                        "params": params,
+                    })
+                },
+                true,
+            )?;
             let resp = resp_opt.ok_or_else(|| InventoryError::Deserialization {
                 message: "MCP tools/list returned empty body".to_owned(),
             })?;
@@ -520,20 +618,20 @@ impl McpBridge for HttpMcpClient {
             });
         }
 
-        self.initialize()?;
-        let session_id = self.cached_session_id()?;
-        let req_id = self.next_id();
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "tools/call",
-            "params": {
-                "name": trimmed_name,
-                "arguments": arguments,
-            }
-        });
-
-        let (resp_opt, _) = self.post_jsonrpc(&payload, session_id.as_deref(), true)?;
+        let (resp_opt, _) = self.post_jsonrpc_with_session_retry(
+            |req_id| {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": trimmed_name,
+                        "arguments": arguments,
+                    }
+                })
+            },
+            true,
+        )?;
         let resp = resp_opt.ok_or_else(|| InventoryError::Deserialization {
             message: format!("MCP tools/call '{trimmed_name}' returned empty body"),
         })?;
@@ -1048,6 +1146,183 @@ mod tests {
             .call_tool("get_asset", &serde_json::json!({ "id": 9999 }))
             .expect_err("MCP isError must surface");
         assert!(mcp_err.to_string().contains("Snipe-IT asset not found"));
+
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn test_http_mcp_client_resets_stale_session_and_retries_once_on_404_or_400() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+
+        let server = thread::spawn(move || {
+            let init_reply = |id: &Value| {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                })
+                .to_string()
+            };
+
+            // 1. Initial initialize -> sess-v1
+            let (mut s1, _) = listener.accept().expect("accept init 1");
+            let (_, _, h1, b1) = read_http_request(&mut s1);
+            assert!(h1.iter().all(|(k, _)| k != "mcp-session-id"));
+            let req1: Value = serde_json::from_str(&b1).expect("init 1 json");
+            write_http_response(
+                &mut s1,
+                "200 OK",
+                &[("Mcp-Session-Id", "sess-v1")],
+                "application/json",
+                &init_reply(&req1["id"]),
+            );
+
+            // 2. Initial notifications/initialized
+            let (mut s2, _) = listener.accept().expect("accept notif 1");
+            let _ = read_http_request(&mut s2);
+            write_http_response(&mut s2, "202 Accepted", &[], "application/json", "");
+
+            // 3. tools/list with stale sess-v1 -> 404 Not Found (simulates restart)
+            let (mut s3, _) = listener.accept().expect("accept stale tools/list");
+            let (_, _, h3, b3) = read_http_request(&mut s3);
+            let sid3 = h3
+                .iter()
+                .find(|(k, _)| k == "mcp-session-id")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(sid3, Some("sess-v1"));
+            let req3: Value = serde_json::from_str(&b3).expect("stale list json");
+            assert_eq!(req3["method"], "tools/list");
+            write_http_response(
+                &mut s3,
+                "404 Not Found",
+                &[],
+                "text/plain",
+                "Unknown session",
+            );
+
+            // 4. Automatic re-initialize without stale session id -> sess-v2
+            let (mut s4, _) = listener.accept().expect("accept init 2");
+            let (_, _, h4, b4) = read_http_request(&mut s4);
+            assert!(
+                h4.iter().all(|(k, _)| k != "mcp-session-id"),
+                "re-init must not send stale Mcp-Session-Id"
+            );
+            let req4: Value = serde_json::from_str(&b4).expect("init 2 json");
+            assert_eq!(req4["method"], "initialize");
+            write_http_response(
+                &mut s4,
+                "200 OK",
+                &[("Mcp-Session-Id", "sess-v2")],
+                "application/json",
+                &init_reply(&req4["id"]),
+            );
+
+            // 5. Re-initialize notifications/initialized with sess-v2
+            let (mut s5, _) = listener.accept().expect("accept notif 2");
+            let (_, _, h5, _) = read_http_request(&mut s5);
+            let sid5 = h5
+                .iter()
+                .find(|(k, _)| k == "mcp-session-id")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(sid5, Some("sess-v2"));
+            write_http_response(&mut s5, "202 Accepted", &[], "application/json", "");
+
+            // 6. Retried tools/list with fresh sess-v2 -> 200 OK
+            let (mut s6, _) = listener.accept().expect("accept retried tools/list");
+            let (_, _, h6, b6) = read_http_request(&mut s6);
+            let sid6 = h6
+                .iter()
+                .find(|(k, _)| k == "mcp-session-id")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(sid6, Some("sess-v2"));
+            let req6: Value = serde_json::from_str(&b6).expect("retried list json");
+            assert_eq!(req6["method"], "tools/list");
+            let tools_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req6["id"],
+                "result": {
+                    "tools": [{
+                        "name": "search_assets",
+                        "description": "Search",
+                        "inputSchema": { "type": "object" }
+                    }]
+                }
+            });
+            write_http_response(
+                &mut s6,
+                "200 OK",
+                &[],
+                "application/json",
+                &tools_resp.to_string(),
+            );
+
+            // 7. tools/call with sess-v2 -> 400 -> re-init sess-v3 -> retry
+            let (mut s7, _) = listener.accept().expect("accept stale tools/call");
+            let (_, _, h7, _) = read_http_request(&mut s7);
+            let sid7 = h7
+                .iter()
+                .find(|(k, _)| k == "mcp-session-id")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(sid7, Some("sess-v2"));
+            write_http_response(&mut s7, "400 Bad Request", &[], "text/plain", "Bad session");
+
+            let (mut s8, _) = listener.accept().expect("accept init 3");
+            let (_, _, h8, b8) = read_http_request(&mut s8);
+            assert!(h8.iter().all(|(k, _)| k != "mcp-session-id"));
+            let req8: Value = serde_json::from_str(&b8).expect("init 3 json");
+            write_http_response(
+                &mut s8,
+                "200 OK",
+                &[("Mcp-Session-Id", "sess-v3")],
+                "application/json",
+                &init_reply(&req8["id"]),
+            );
+
+            let (mut s9, _) = listener.accept().expect("accept notif 3");
+            let _ = read_http_request(&mut s9);
+            write_http_response(&mut s9, "202 Accepted", &[], "application/json", "");
+
+            let (mut s10, _) = listener.accept().expect("accept retried tools/call");
+            let (_, _, h10, b10) = read_http_request(&mut s10);
+            let sid10 = h10
+                .iter()
+                .find(|(k, _)| k == "mcp-session-id")
+                .map(|(_, v)| v.as_str());
+            assert_eq!(sid10, Some("sess-v3"));
+            let req10: Value = serde_json::from_str(&b10).expect("retried call json");
+            let call_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req10["id"],
+                "result": { "content": [{ "type": "text", "text": "recovered" }], "isError": false }
+            });
+            write_http_response(
+                &mut s10,
+                "200 OK",
+                &[],
+                "application/json",
+                &call_resp.to_string(),
+            );
+        });
+
+        let client = HttpMcpClient::new(&format!("http://{addr}/mcp"), Duration::from_secs(5))
+            .expect("valid url");
+        let tools = client
+            .list_gemini_tools(DestructiveToolPolicy::ExcludeDeletes)
+            .expect("tools/list must recover after 404 re-init");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name(), "search_assets");
+        client
+            .with_session_id(|sid| assert_eq!(sid, Some("sess-v2")))
+            .expect("session read");
+
+        let call_res = client
+            .call_tool("search_assets", &serde_json::json!({ "query": "BOX-042" }))
+            .expect("tools/call must recover after 400 re-init");
+        assert_eq!(call_res["content"][0]["text"], "recovered");
+        client
+            .with_session_id(|sid| assert_eq!(sid, Some("sess-v3")))
+            .expect("session read");
 
         server.join().expect("server thread");
     }

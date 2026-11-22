@@ -256,7 +256,11 @@ impl BoxLabelSpec {
     /// Computes the full URL encoded into the box's QR code.
     #[must_use]
     pub fn qr_payload_url(&self) -> String {
-        let base = self.base_url.trim_end_matches('/');
+        let trimmed = self.base_url.trim_end_matches('/');
+        let base = trimmed
+            .strip_suffix("/api/v1")
+            .unwrap_or(trimmed)
+            .trim_end_matches('/');
         match self.location_id {
             Some(id) => format!("{base}/locations/{id}"),
             None => format!("{base}/{}", self.label_id),
@@ -466,6 +470,23 @@ mod tests {
         let spec = BoxLabelSpec::new(
             "BOX-042",
             "https://inventory.molinadeveloping.com",
+            "box",
+            make_test_location_path(),
+            vec![],
+        )
+        .expect("valid spec")
+        .with_location_id(42);
+        assert_eq!(
+            spec.qr_payload_url(),
+            "https://inventory.molinadeveloping.com/locations/42"
+        );
+    }
+
+    #[test]
+    fn test_box_label_spec_qr_url_strips_api_v1_suffix_and_trailing_slashes() {
+        let spec = BoxLabelSpec::new(
+            "BOX-042",
+            "https://inventory.molinadeveloping.com/api/v1/",
             "box",
             make_test_location_path(),
             vec![],

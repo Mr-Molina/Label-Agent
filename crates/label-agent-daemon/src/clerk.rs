@@ -205,22 +205,40 @@ pub(crate) trait LiveSessionFactory {
 /// Production [`LiveSessionFactory`] backed by [`TungsteniteLiveSession`].
 #[derive(Clone)]
 pub(crate) struct TungsteniteLiveSessionFactory {
-    api_key: String,
+    api_key: Option<String>,
 }
 
 impl fmt::Debug for TungsteniteLiveSessionFactory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = if self.api_key.is_some() {
+            Some("[REDACTED]")
+        } else {
+            None
+        };
         f.debug_struct("TungsteniteLiveSessionFactory")
-            .field("api_key", &"[REDACTED]")
+            .field("api_key", &redacted)
             .finish()
     }
 }
 
 impl TungsteniteLiveSessionFactory {
-    /// Creates a new WebSocket factory with the resolved Gemini API key.
+    /// Creates a new WebSocket factory with an optional Gemini API key.
     #[must_use]
-    pub(crate) fn new(api_key: String) -> Self {
+    pub(crate) fn new(api_key: Option<String>) -> Self {
         Self { api_key }
+    }
+
+    fn connect_with_env(
+        &self,
+        gemini_key: Option<&str>,
+        stt_key: Option<&str>,
+    ) -> Result<TungsteniteLiveSession, VoiceError> {
+        let resolved = match self.api_key.as_deref() {
+            Some(key) if !key.trim().is_empty() => key.to_owned(),
+            _ => resolve_gemini_api_key_from(gemini_key, stt_key)
+                .map_err(|message| VoiceError::AudioCapture { message })?,
+        };
+        TungsteniteLiveSession::connect(&resolved)
     }
 }
 
@@ -228,7 +246,9 @@ impl LiveSessionFactory for TungsteniteLiveSessionFactory {
     type Session = TungsteniteLiveSession;
 
     fn connect(&mut self) -> Result<Self::Session, VoiceError> {
-        TungsteniteLiveSession::connect(&self.api_key)
+        let gemini = std::env::var("GEMINI_API_KEY").ok();
+        let stt = std::env::var("STT_API_KEY").ok();
+        self.connect_with_env(gemini.as_deref(), stt.as_deref())
     }
 }
 
@@ -581,8 +601,9 @@ impl<
                 self.mcp_healthy = true;
                 tools
             }
-            Err(_) => {
-                self.mcp_healthy = self.mcp.health_check();
+            Err(err) => {
+                eprintln!("label-agent warning: failed to list snipeit-mcp tools: {err}");
+                self.mcp_healthy = false;
                 Vec::new()
             }
         };
@@ -784,18 +805,7 @@ impl<
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing required 'box_code' string".to_owned())?;
 
-        let copies: u8 = match args.get("copies") {
-            None | Some(Value::Null) => 1,
-            Some(val) => {
-                let raw = val
-                    .as_i64()
-                    .ok_or_else(|| "'copies' must be an integer between 1 and 255".to_owned())?;
-                u8::try_from(raw)
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| "'copies' must be between 1 and 255".to_owned())?
-            }
-        };
+        let copies = parse_print_copies(args.get("copies"))?;
 
         let loc = self
             .repo
@@ -911,6 +921,28 @@ impl<
             s.mcp_healthy = mcp;
             s.live_session_warm = warm;
         });
+    }
+}
+
+fn parse_print_copies(val: Option<&Value>) -> Result<u8, String> {
+    match val {
+        None | Some(Value::Null) => Ok(1),
+        Some(num) => {
+            if let Some(raw) = num.as_u64() {
+                return u8::try_from(raw)
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| "'copies' must be between 1 and 255".to_owned());
+            }
+            if let Some(f) = num.as_f64() {
+                if f.is_finite() && f.fract() == 0.0 && (1.0..=20.0).contains(&f) {
+                    if let Some(n) = (1_u8..=20_u8).find(|&c| f64::from(c) == f) {
+                        return Ok(n);
+                    }
+                }
+            }
+            Err("'copies' must be an integer between 1 and 255".to_owned())
+        }
     }
 }
 
@@ -1093,6 +1125,7 @@ mod tests {
         calls: Mutex<Vec<(String, Value)>>,
         healthy: bool,
         bypass_delete_filter: bool,
+        fail_list_tools: bool,
     }
 
     impl MockMcpBridge {
@@ -1118,6 +1151,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 healthy: true,
                 bypass_delete_filter: false,
+                fail_list_tools: false,
             }
         }
 
@@ -1131,6 +1165,11 @@ mod tests {
             &self,
             policy: DestructiveToolPolicy,
         ) -> Result<Vec<McpToolDeclaration>, InventoryError> {
+            if self.fail_list_tools {
+                return Err(InventoryError::HttpTransport {
+                    message: "simulated tools/list failure".to_owned(),
+                });
+            }
             let mut out = Vec::new();
             for tool in &self.tools {
                 if !self.bypass_delete_filter
@@ -1803,5 +1842,115 @@ mod tests {
         assert_eq!(coord.audio.warm_calls, warm_calls_after_err);
         assert_eq!(coord.audio.playback_writes.len(), writes_after_err);
         let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    #[test]
+    fn test_tungstenite_live_session_factory_defers_missing_api_key_until_connect() {
+        let mut factory = TungsteniteLiveSessionFactory::new(None);
+        let err = factory
+            .connect_with_env(None, None)
+            .expect_err("connect without env keys must fail");
+        match &err {
+            VoiceError::AudioCapture { message } => {
+                assert!(
+                    message.contains("Missing GEMINI_API_KEY"),
+                    "unexpected missing-key message: {message}"
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        if std::env::var_os("GEMINI_API_KEY").is_none() && std::env::var_os("STT_API_KEY").is_none()
+        {
+            let trait_err = factory
+                .connect()
+                .expect_err("trait connect without env keys must fail");
+            assert!(trait_err.to_string().contains("Missing GEMINI_API_KEY"));
+        }
+
+        let redacted_dbg = format!(
+            "{:?}",
+            TungsteniteLiveSessionFactory::new(Some("super-secret-live-key".to_owned()))
+        );
+        assert!(redacted_dbg.contains("[REDACTED]"));
+        assert!(!redacted_dbg.contains("super-secret-live-key"));
+        let empty_dbg = format!("{factory:?}");
+        assert!(empty_dbg.contains("None"));
+    }
+
+    #[test]
+    fn test_list_gemini_tools_failure_marks_mcp_unhealthy_despite_health_check_true() {
+        let spool_dir = std::env::temp_dir().join("label_agent_test_mcp_list_err");
+        let _ = std::fs::remove_dir_all(&spool_dir);
+
+        let mut mcp = MockMcpBridge::new();
+        mcp.healthy = true;
+        mcp.fail_list_tools = true;
+        let shared = SharedClerkStatus::new(ClerkRuntimeStatus::new(true, true, false));
+
+        let mut coord = ClerkCoordinator::new(
+            MockAudioEndpoint::new(),
+            MockLiveSessionFactory::new(),
+            mcp,
+            DemoInventoryRepository::new(),
+            SpoolManager::new(spool_dir.clone()),
+            DryRunTransport::new(),
+            ClerkConfig::default(),
+        )
+        .with_status(shared.clone());
+
+        let t0 = Instant::now();
+        coord
+            .handle_button_event(EnenceButtonEvent::ButtonADown, t0)
+            .expect("wake succeeds with local print_box_label fallback");
+        assert!(
+            !shared.snapshot().mcp_healthy(),
+            "mcp_healthy must become false when tools/list fails even if /healthz is true"
+        );
+        assert!(coord.live_factory.snapshot().sent_messages[0]
+            .to_string()
+            .contains("print_box_label"));
+
+        coord
+            .handle_button_event(
+                EnenceButtonEvent::ButtonAUp,
+                t0 + Duration::from_millis(200),
+            )
+            .expect("release");
+        coord.check_idle_timeout(t0 + Duration::from_secs(200));
+        coord.mcp.fail_list_tools = false;
+        coord
+            .handle_button_event(
+                EnenceButtonEvent::ButtonADown,
+                t0 + Duration::from_secs(201),
+            )
+            .expect("second wake succeeds");
+        assert!(shared.snapshot().mcp_healthy());
+        let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    #[test]
+    fn test_parse_print_copies_accepts_integers_and_integral_floats() {
+        assert_eq!(parse_print_copies(None).expect("default 1"), 1);
+        assert_eq!(
+            parse_print_copies(Some(&Value::Null)).expect("null -> 1"),
+            1
+        );
+        assert_eq!(parse_print_copies(Some(&json!(3))).expect("int 3"), 3);
+        assert_eq!(parse_print_copies(Some(&json!(255))).expect("int 255"), 255);
+        assert_eq!(parse_print_copies(Some(&json!(1.0))).expect("float 1.0"), 1);
+        assert_eq!(parse_print_copies(Some(&json!(2.0))).expect("float 2.0"), 2);
+        assert_eq!(
+            parse_print_copies(Some(&json!(20.0))).expect("float 20.0"),
+            20
+        );
+
+        assert!(parse_print_copies(Some(&json!(1.5))).is_err());
+        assert!(parse_print_copies(Some(&json!(0.0))).is_err());
+        assert!(parse_print_copies(Some(&json!(-1.0))).is_err());
+        assert!(parse_print_copies(Some(&json!(21.0))).is_err());
+        assert!(parse_print_copies(Some(&json!(0))).is_err());
+        assert!(parse_print_copies(Some(&json!(256))).is_err());
+        assert!(parse_print_copies(Some(&json!("2"))).is_err());
     }
 }
