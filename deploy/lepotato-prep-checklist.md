@@ -35,14 +35,14 @@ sudo apt install -y bluez bluez-alsa-utils alsa-utils libasound2 cups cups-clien
 sudo usermod -aG bluetooth,audio,lp console-admin
 ```
 
-Configure `bluealsa` to expose the HFP Audio Gateway (`hfp-ag`) profile for `JL_HFP` SCO capture/playback alongside `a2dp-source`:
+Configure `bluealsa` to expose the HFP Audio Gateway (`hfp-ag`) profile for `JL_HFP` SCO capture/playback alongside `a2dp-source`. On Debian 13 (`trixie`) `arm64`, `bluez-alsa-utils` (`4.3.1-3`) installs `bluealsa.service` (`/usr/bin/bluealsa -S -p hfp-ag -p a2dp-source` via `/etc/systemd/system/bluealsa.service.d/override.conf`), matching the `After=`/`Wants=` dependencies in `label-agent.service`:
 
 ```bash
 sudo mkdir -p /etc/systemd/system/bluealsa.service.d
 sudo tee /etc/systemd/system/bluealsa.service.d/override.conf >/dev/null <<'EOF'
 [Service]
 ExecStart=
-ExecStart=/usr/bin/bluealsa -p hfp-ag -p a2dp-source
+ExecStart=/usr/bin/bluealsa -S -p hfp-ag -p a2dp-source
 EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now bluetooth.service bluealsa.service
@@ -80,14 +80,12 @@ Ensure `System clock synchronized: yes` and `NTP service: active`.
 
 ---
 
-### Step 4: Populate Secrets & Environment Overrides (`/etc/label-agent/label-agent.env`)
-Create `/etc/label-agent/label-agent.env` with strict `0600` ownership for `console-admin` (shared via `EnvironmentFile=-/etc/label-agent/label-agent.env` by both `snipeit-mcp.service` and `label-agent.service`):
+### Step 4: Populate Secrets & Isolated Environment Files
+Keep secrets isolated per service: `/etc/label-agent/label-agent.env` (`0600`) serves `label-agent.service` only, while `/etc/snipeit-mcp.env` (`0600`) serves `snipeit-mcp.service` only so `GEMINI_API_KEY` is never exposed to the MCP sidecar:
 
 ```bash
-sudo mkdir -p /etc/label-agent
 sudo install -m 0750 -o console-admin -g console-admin -d /etc/label-agent
 sudo tee /etc/label-agent/label-agent.env >/dev/null <<'EOF'
-SNIPEIT_API_KEY=<redacted-snipeit-api-key>
 GEMINI_API_KEY=<redacted-gemini-api-key>
 
 # Optional Enence RCSP / button mapping overrides (uncomment if overriding compiled defaults)
@@ -97,6 +95,16 @@ GEMINI_API_KEY=<redacted-gemini-api-key>
 EOF
 sudo chown console-admin:console-admin /etc/label-agent/label-agent.env
 sudo chmod 0600 /etc/label-agent/label-agent.env
+
+sudo tee /etc/snipeit-mcp.env >/dev/null <<'EOF'
+SNIPEIT_URL=https://inventory.molinadeveloping.com
+SNIPEIT_API_KEY=<token>
+MCP_HOST=127.0.0.1
+MCP_PORT=8000
+MCP_ENABLE_LOGISTICS=true
+EOF
+sudo chown console-admin:console-admin /etc/snipeit-mcp.env
+sudo chmod 0600 /etc/snipeit-mcp.env
 ```
 
 ---
@@ -106,7 +114,7 @@ On the development workstation (`console-admin@workstation`):
 
 1. **Cross-Compile `snipeit-mcp` for ARM64 (`aarch64-unknown-linux-gnu`)**:
    ```bash
-   cd /home/console-admin/Github/Snipe-IT-MCP
+   cd /home/console-admin/Github/Inventory-Server/MCPServer
    rustup target add aarch64-unknown-linux-gnu
    cargo build --release --target aarch64-unknown-linux-gnu
    scp target/aarch64-unknown-linux-gnu/release/snipeit-mcp console-admin@10.0.0.68:/tmp/snipeit-mcp.new
@@ -128,12 +136,7 @@ On the development workstation (`console-admin@workstation`):
    Type=simple
    User=console-admin
    Group=console-admin
-   Environment=MCP_TRANSPORT=http
-   Environment=MCP_HOST=127.0.0.1
-   Environment=MCP_PORT=8000
-   Environment=SNIPEIT_URL=https://inventory.molinadeveloping.com
-   Environment=MCP_ENABLE_LOGISTICS=true
-   EnvironmentFile=-/etc/label-agent/label-agent.env
+   EnvironmentFile=/etc/snipeit-mcp.env
    ExecStart=/opt/MCPServer/bin/snipeit-mcp
    Restart=on-failure
    RestartSec=5s
@@ -156,7 +159,7 @@ On the development workstation (`console-admin@workstation`):
 1. **Export Bond from `pc-1` before unplugging the dongle**:
    ```bash
    # On pc-1:
-   sudo tar -C /var/lib/bluetooth/04:7F:0E:01:21:B3 -czf /tmp/enence-bond.tar.gz 84:82:51:0D:10:0A
+   sudo tar -C /var/lib/bluetooth -czpf /tmp/enence-bond.tar.gz 04:7F:0E:01:21:B3
    scp /tmp/enence-bond.tar.gz console-admin@10.0.0.68:/tmp/enence-bond.tar.gz
    ```
 
@@ -165,15 +168,14 @@ On the development workstation (`console-admin@workstation`):
    # On 10.0.0.68:
    lsusb | grep -i "33fa:0012"
    sudo systemctl stop bluealsa.service bluetooth.service
-   sudo mkdir -p /var/lib/bluetooth/04:7F:0E:01:21:B3
-   sudo tar -C /var/lib/bluetooth/04:7F:0E:01:21:B3 -xzf /tmp/enence-bond.tar.gz
+   sudo install -d -m 0700 /var/lib/bluetooth
+   sudo tar -C /var/lib/bluetooth -xzpf /tmp/enence-bond.tar.gz
    rm -f /tmp/enence-bond.tar.gz
 
-   # Ensure Trusted=true in the restored device info file
-   sudo grep -q '^Trusted=true' /var/lib/bluetooth/04:7F:0E:01:21:B3/84:82:51:0D:10:0A/info || \
-     echo 'Trusted=true' | sudo tee -a /var/lib/bluetooth/04:7F:0E:01:21:B3/84:82:51:0D:10:0A/info
-
+   # Start BlueZ with the UGREEN BT6.0 Adapter attached, then set Trusted=true cleanly
+   # (Alternatively, update Trusted=true inside [General] via Python configparser while bluetooth.service is stopped)
    sudo systemctl start bluetooth.service bluealsa.service
+   bluetoothctl trust 84:82:51:0D:10:0A
    bluetoothctl info 84:82:51:0D:10:0A
    ```
    Confirm `Trusted: yes` and `Paired: yes` (and `Connected: yes` when the Enence is powered on).
@@ -194,9 +196,15 @@ On the development workstation (`console-admin@workstation`):
 2. **Backup Existing Binary and Deploy New Executable to `10.0.0.68`**:
    ```bash
    scp target/aarch64-unknown-linux-gnu/release/label-agent console-admin@10.0.0.68:/tmp/label-agent.new
-   ssh console-admin@10.0.0.68 "if [ -f /usr/local/bin/label-agent ]; then sudo cp -a /usr/local/bin/label-agent /usr/local/bin/label-agent.v1.bak; fi && \
-     sudo install -m 0755 /tmp/label-agent.new /usr/local/bin/label-agent && \
-     rm -f /tmp/label-agent.new"
+   ssh console-admin@10.0.0.68 'if [ -f /usr/local/bin/label-agent ]; then
+     if [ ! -e /usr/local/bin/label-agent.v1.bak ]; then
+       sudo cp -np /usr/local/bin/label-agent /usr/local/bin/label-agent.v1.bak
+     else
+       sudo cp -np /usr/local/bin/label-agent "/usr/local/bin/label-agent.$(date +%Y%m%d%H%M%S).bak"
+     fi
+   fi &&
+   sudo install -m 0755 /tmp/label-agent.new /usr/local/bin/label-agent &&
+   rm -f /tmp/label-agent.new'
    ```
 
 3. **Install and Enable Systemd Service Unit**:
