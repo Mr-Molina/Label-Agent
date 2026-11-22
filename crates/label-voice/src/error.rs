@@ -44,6 +44,13 @@ pub enum VoiceError {
         /// Detailed socket or connection failure message.
         message: String,
     },
+
+    /// Peer did not send any `RcspAuth` Step 2 bytes before timeout or EOF.
+    #[error("bluetooth RcspAuth step 2 unanswered (0/17 bytes): {reason}")]
+    RcspStep2Unanswered {
+        /// Underlying transport timeout or EOF reason.
+        reason: String,
+    },
 }
 
 #[cfg(test)]

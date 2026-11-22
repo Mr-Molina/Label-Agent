@@ -475,13 +475,11 @@ fn format_rcsp_frame(frame: &RcspFrame) -> String {
     )
 }
 
-fn is_step2_zero_byte_timeout(err: &VoiceError) -> bool {
-    let msg = err.to_string();
-    msg.contains("step 2")
-        && msg.contains("0/17 bytes")
-        && (msg.contains("Resource temporarily unavailable")
-            || msg.contains("timed out")
-            || msg.contains("os error 11"))
+/// Returns `true` when `RcspAuth` Step 2 received zero bytes (timeout or
+/// immediate EOF) and the probe should fall back to passive RFCOMM listening.
+#[must_use]
+fn is_step2_unanswered(err: &VoiceError) -> bool {
+    matches!(err, VoiceError::RcspStep2Unanswered { .. })
 }
 
 /// Connects to an Enence device over RFCOMM Channel 2, runs `JieLi` `RcspAuth`,
@@ -512,7 +510,7 @@ fn run_enence_probe(mac_str: &str, timeout: Duration) -> Result<String, String> 
                         timeout.as_secs()
                     );
                 }
-                Err(ref err) if is_step2_zero_byte_timeout(err) => {
+                Err(ref err) if is_step2_unanswered(err) => {
                     println!(
                         "[enence-probe] stock RcspAuth unanswered; falling back to passive \
                          RFCOMM listener — set LABEL_AGENT_RCSP_KEY_HEX or \
@@ -723,5 +721,69 @@ mod tests {
             assert!(tspl_text.contains("https://inventory.molinadeveloping.com/locations/6"));
         });
         let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    struct ZeroByteStep2Stream {
+        mode: std::io::ErrorKind,
+    }
+
+    impl std::io::Read for ZeroByteStep2Stream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.mode == std::io::ErrorKind::UnexpectedEof {
+                Ok(0)
+            } else {
+                Err(std::io::Error::new(self.mode, "simulated zero-byte read"))
+            }
+        }
+    }
+
+    impl std::io::Write for ZeroByteStep2Stream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_is_step2_unanswered_matches_structured_variant_only() {
+        assert!(is_step2_unanswered(&VoiceError::RcspStep2Unanswered {
+            reason: "Resource temporarily unavailable (os error 11)".to_owned(),
+        }));
+        assert!(is_step2_unanswered(&VoiceError::RcspStep2Unanswered {
+            reason: "peer closed stream (EOF after 0/17 bytes)".to_owned(),
+        }));
+        assert!(!is_step2_unanswered(&VoiceError::BluetoothTransport {
+            message: "RcspAuth step 2 peer response EOF after 0/17 bytes".to_owned(),
+        }));
+        assert!(!is_step2_unanswered(&VoiceError::BluetoothProtocol {
+            message: "step 2 cipher mismatch".to_owned(),
+        }));
+
+        let mut timeout_stream = ZeroByteStep2Stream {
+            mode: std::io::ErrorKind::TimedOut,
+        };
+        let err = run_rcsp_mutual_auth_with_key(
+            &mut timeout_stream,
+            [0x11; 16],
+            &label_voice::RCSP_AUTH_KEY,
+            &label_voice::RCSP_AUTH_BDADDR,
+        )
+        .expect_err("timed out step 2 must error");
+        assert!(is_step2_unanswered(&err));
+
+        let mut eof_stream = ZeroByteStep2Stream {
+            mode: std::io::ErrorKind::UnexpectedEof,
+        };
+        let eof_err = run_rcsp_mutual_auth_with_key(
+            &mut eof_stream,
+            [0x11; 16],
+            &label_voice::RCSP_AUTH_KEY,
+            &label_voice::RCSP_AUTH_BDADDR,
+        )
+        .expect_err("EOF step 2 must error");
+        assert!(is_step2_unanswered(&eof_err));
     }
 }

@@ -323,56 +323,63 @@ impl RcspStreamDecoder {
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<EnenceButtonEvent> {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
+        let mut cursor = 0_usize;
 
-        while !self.buffer.is_empty() {
-            if self.buffer.starts_with(&FRAME_MAGIC) {
-                if self.buffer.len() < 8 {
+        while cursor < self.buffer.len() {
+            let remaining = &self.buffer[cursor..];
+
+            if let Some(rule) = self
+                .raw_prefixes
+                .iter()
+                .find(|r| !r.prefix.is_empty() && remaining.starts_with(&r.prefix))
+            {
+                let prefix_len = rule.prefix.len();
+                events.push(rule.kind.to_event());
+                cursor += prefix_len;
+                continue;
+            }
+
+            if remaining.starts_with(&FRAME_MAGIC) {
+                if remaining.len() < 8 {
                     break;
                 }
-                let payload_len = usize::from(u16::from_be_bytes([self.buffer[5], self.buffer[6]]));
+                let payload_len = usize::from(u16::from_be_bytes([remaining[5], remaining[6]]));
                 if payload_len <= MAX_FRAME_PAYLOAD {
                     let total_len = 8 + payload_len;
-                    if self.buffer.len() < total_len {
+                    if remaining.len() < total_len {
                         break;
                     }
-                    if self.buffer[total_len - 1] == FRAME_END {
-                        let flag = self.buffer[3];
-                        let opcode = self.buffer[4];
-                        let payload = self.buffer[7..7 + payload_len].to_vec();
-                        self.buffer.drain(..total_len);
-                        let frame = RcspFrame::new(flag, opcode, payload);
+                    if remaining[total_len - 1] == FRAME_END {
+                        let frame = RcspFrame::new(
+                            remaining[3],
+                            remaining[4],
+                            remaining[7..7 + payload_len].to_vec(),
+                        );
                         events.push(self.classify_frame(&frame));
+                        cursor += total_len;
                         continue;
                     }
                 }
             }
 
-            if let Some(rule) = self
-                .raw_prefixes
-                .iter()
-                .find(|r| !r.prefix.is_empty() && self.buffer.starts_with(&r.prefix))
-            {
-                let prefix_len = rule.prefix.len();
-                let event = rule.kind.to_event();
-                self.buffer.drain(..prefix_len);
-                events.push(event);
-                continue;
-            }
-
-            if is_partial_magic(&self.buffer) || self.is_partial_raw_prefix() {
+            if is_partial_magic(remaining) || is_partial_raw_prefix(remaining, &self.raw_prefixes) {
                 break;
             }
-            self.buffer.drain(..1);
+            cursor += 1;
+        }
+
+        if cursor > 0 {
+            self.buffer.drain(..cursor);
         }
 
         events
     }
+}
 
-    fn is_partial_raw_prefix(&self) -> bool {
-        self.raw_prefixes.iter().any(|rule| {
-            self.buffer.len() < rule.prefix.len() && rule.prefix.starts_with(&self.buffer)
-        })
-    }
+fn is_partial_raw_prefix(buf: &[u8], raw_prefixes: &[RawPrefixRule]) -> bool {
+    raw_prefixes
+        .iter()
+        .any(|rule| buf.len() < rule.prefix.len() && rule.prefix.starts_with(buf))
 }
 
 fn is_partial_magic(buf: &[u8]) -> bool {
@@ -563,7 +570,7 @@ pub fn run_rcsp_mutual_auth_with_key<S: Read + Write>(
 
     // Step 2: Peer responds 0x01 || E1(K, host_rand, BDADDR) (17 B).
     let mut step2 = [0_u8; 17];
-    read_exact_msg(stream, &mut step2, "step 2 peer response")?;
+    read_exact_msg(stream, &mut step2, "step 2 peer response", true)?;
     if step2[0] != 0x01 {
         return Err(VoiceError::BluetoothProtocol {
             message: format!(
@@ -599,7 +606,7 @@ pub fn run_rcsp_mutual_auth_with_key<S: Read + Write>(
 
     // Step 4: Peer sends 0x00 || dev_rand (17 B).
     let mut step4 = [0_u8; 17];
-    read_exact_msg(stream, &mut step4, "step 4 peer challenge")?;
+    read_exact_msg(stream, &mut step4, "step 4 peer challenge", false)?;
     if step4[0] != 0x00 {
         return Err(VoiceError::BluetoothProtocol {
             message: format!(
@@ -621,7 +628,7 @@ pub fn run_rcsp_mutual_auth_with_key<S: Read + Write>(
 
     // Step 6: Peer confirms 0x02 || "pass" (5 B).
     let mut step6 = [0_u8; 5];
-    read_exact_msg(stream, &mut step6, "step 6 peer pass")?;
+    read_exact_msg(stream, &mut step6, "step 6 peer pass", false)?;
     if step6 != PASS_ACK {
         return Err(VoiceError::BluetoothProtocol {
             message: format!(
@@ -655,11 +662,17 @@ fn read_exact_msg<R: Read>(
     stream: &mut R,
     buf: &mut [u8],
     context: &str,
+    unanswered_on_zero: bool,
 ) -> Result<(), VoiceError> {
     let mut read_so_far = 0_usize;
     while read_so_far < buf.len() {
         match stream.read(&mut buf[read_so_far..]) {
             Ok(0) => {
+                if unanswered_on_zero && read_so_far == 0 {
+                    return Err(VoiceError::RcspStep2Unanswered {
+                        reason: format!("peer closed stream (EOF after 0/{} bytes)", buf.len()),
+                    });
+                }
                 return Err(VoiceError::BluetoothTransport {
                     message: format!(
                         "RcspAuth {context} EOF after {read_so_far}/{} bytes (partial={})",
@@ -673,6 +686,19 @@ fn read_exact_msg<R: Read>(
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             Err(err) => {
+                if unanswered_on_zero
+                    && read_so_far == 0
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::UnexpectedEof
+                    )
+                {
+                    return Err(VoiceError::RcspStep2Unanswered {
+                        reason: err.to_string(),
+                    });
+                }
                 return Err(VoiceError::BluetoothTransport {
                     message: format!(
                         "RcspAuth {context} read failed after {read_so_far}/{} bytes \
@@ -880,5 +906,112 @@ mod tests {
             }
         );
         assert!(RcspHandshakeMode::from_env_values(None, Some("1234")).is_err());
+    }
+
+    struct SilentStep2Peer {
+        step2_result: fn(&mut [u8]) -> io::Result<usize>,
+        partial_sent: bool,
+    }
+
+    impl Read for SilentStep2Peer {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.partial_sent {
+                return Ok(0);
+            }
+            let res = (self.step2_result)(buf);
+            if matches!(res, Ok(n) if n > 0) {
+                self.partial_sent = true;
+            }
+            res
+        }
+    }
+
+    impl Write for SilentStep2Peer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_rcsp_mutual_auth_step2_timeout_and_eof_emit_unanswered_variant() {
+        let mut timeout_peer = SilentStep2Peer {
+            step2_result: |_| {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Resource temporarily unavailable",
+                ))
+            },
+            partial_sent: false,
+        };
+        let timeout_err = run_rcsp_mutual_auth(&mut timeout_peer, [0x42; 16])
+            .expect_err("step 2 timeout must fail");
+        assert!(
+            matches!(timeout_err, VoiceError::RcspStep2Unanswered { .. }),
+            "expected RcspStep2Unanswered on timeout, got: {timeout_err:?}"
+        );
+
+        let mut eof_peer = SilentStep2Peer {
+            step2_result: |_| Ok(0),
+            partial_sent: false,
+        };
+        let eof_err =
+            run_rcsp_mutual_auth(&mut eof_peer, [0x42; 16]).expect_err("step 2 EOF must fail");
+        assert!(
+            matches!(eof_err, VoiceError::RcspStep2Unanswered { .. }),
+            "expected RcspStep2Unanswered on immediate EOF, got: {eof_err:?}"
+        );
+
+        let mut partial_peer = SilentStep2Peer {
+            step2_result: |buf| {
+                buf[0] = 0x01;
+                Ok(1)
+            },
+            partial_sent: false,
+        };
+        let partial_err = run_rcsp_mutual_auth(&mut partial_peer, [0x42; 16])
+            .expect_err("step 2 partial EOF must fail");
+        assert!(
+            matches!(partial_err, VoiceError::BluetoothTransport { .. }),
+            "expected BluetoothTransport on partial 1/17 EOF, got: {partial_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_rcsp_stream_decoder_short_magic_raw_prefix_and_noise_skipping() {
+        let mut dec = RcspStreamDecoder::with_mapping_spec("VolumeDown=RAW:FEDCBA01")
+            .expect("RAW:FEDCBA01 spec must parse");
+
+        // Complete <8-byte raw prefix starting with FE DC BA must emit immediately.
+        assert_eq!(
+            dec.push_bytes(&[0xFE, 0xDC, 0xBA, 0x01]),
+            vec![EnenceButtonEvent::VolumeDown]
+        );
+
+        // Split across FE DC BA and trailing 0x01 must buffer and emit on completion.
+        assert!(dec.push_bytes(&[0xFE, 0xDC, 0xBA]).is_empty());
+        assert_eq!(dec.push_bytes(&[0x01]), vec![EnenceButtonEvent::VolumeDown]);
+
+        // Skip noise + match short raw prefix + standard RCSP frame + split magic.
+        let mut stream = vec![0x12; 32];
+        stream.extend_from_slice(&[0xFE, 0xDC, 0xBA, 0x01]);
+        stream.extend_from_slice(&[0x99, 0x88, 0x77]);
+        stream.extend_from_slice(&[0xFE, 0xDC, 0xBA, 0xC0, 0x04, 0x00, 0x00, 0xEF]);
+        stream.extend_from_slice(&[0xFE, 0xDC]);
+
+        assert_eq!(
+            dec.push_bytes(&stream),
+            vec![
+                EnenceButtonEvent::VolumeDown,
+                EnenceButtonEvent::ButtonADown
+            ]
+        );
+        assert_eq!(
+            dec.push_bytes(&[0xBA, 0xC0, 0x05, 0x00, 0x00, 0xEF]),
+            vec![EnenceButtonEvent::ButtonAUp]
+        );
     }
 }
