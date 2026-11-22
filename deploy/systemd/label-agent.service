@@ -1,14 +1,21 @@
 [Unit]
 Description=Label-Agent Autonomous Voice & Inventory Label Appliance
 Documentation=https://github.com/Mr-Molina/Label-Agent
-After=network-online.target cups.service ntpsec.service
-Wants=network-online.target
+After=network-online.target cups.service ntpsec.service bluetooth.service bluealsa.service snipeit-mcp.service
+Wants=network-online.target bluetooth.service bluealsa.service snipeit-mcp.service
 
 [Service]
 Type=simple
 User=console-admin
 Group=console-admin
-SupplementaryGroups=lp audio
+SupplementaryGroups=lp audio bluetooth
+
+# Default environment configuration (placed before EnvironmentFile so /etc/label-agent/label-agent.env overrides defaults)
+# Optional overrides in /etc/label-agent/label-agent.env: GEMINI_API_KEY, SNIPEIT_API_KEY, LABEL_AGENT_RCSP_KEY_HEX, LABEL_AGENT_ENENCE_INIT_HEX, LABEL_AGENT_ENENCE_BTN_MAP
+Environment=RUST_LOG=info,label_agent=debug
+Environment=TMPDIR=/tmp
+Environment=LABEL_AGENT_ENENCE_MAC=84:82:51:0D:10:0A
+Environment=LABEL_AGENT_MCP_URL=http://127.0.0.1:8000/mcp
 EnvironmentFile=-/etc/label-agent/label-agent.env
 
 ExecStart=/usr/local/bin/label-agent --daemon --listen 127.0.0.1:8090 --spool-dir /tmp/label-agent-spool
@@ -27,6 +34,8 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/tmp
 DeviceAllow=/dev/usb/lp0 rw
+DeviceAllow=char-usb_printer rw
+DeviceAllow=char-alsa rw
 NoNewPrivileges=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -35,11 +44,8 @@ RestrictRealtime=true
 RestrictNamespaces=true
 LockPersonality=true
 MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_BLUETOOTH
 LimitNOFILE=65536
-
-# Environment configuration
-Environment=RUST_LOG=info,label_agent=debug
-Environment=TMPDIR=/tmp
 
 [Install]
 WantedBy=multi-user.target
