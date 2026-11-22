@@ -12,8 +12,10 @@ description = "Voice command capture abstractions and intent parser for Label-Ag
 getrandom = { workspace = true }
 label-core = { workspace = true }
 libc = { workspace = true }
+rustls = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tungstenite = { workspace = true }
 ureq = { workspace = true }
 
 [lints]
