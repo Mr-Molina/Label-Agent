@@ -1,6 +1,7 @@
 //! Binary entrypoint for the `label-agent` autonomous appliance daemon.
 
 mod app;
+mod clerk;
 mod cli;
 
 use std::env;

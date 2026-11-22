@@ -3,8 +3,10 @@
 //!
 //! Provides CLI dispatch, spoken voice command handling, `59 mm x 102 mm`
 //! BT320 TSPL2 / PDF / ODT / LBX rendering, physical `/dev/bt320-printer`
-//! (`/dev/usb/lp0`) and CUPS spooling, and an HTTP health/control listener.
+//! (`/dev/usb/lp0`) and CUPS spooling, an Enence Live clerk runner, and an
+//! HTTP health/control listener.
 
+use std::fs::File;
 use std::io::ErrorKind;
 use std::io::Read as _;
 use std::io::Write as _;
@@ -12,6 +14,7 @@ use std::net::TcpListener;
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
+use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -23,6 +26,7 @@ use label_core::PrintMode;
 use label_core::TaxonomyLevel;
 use label_core::VoiceCommandIntent;
 use label_inventory::AssetDto;
+use label_inventory::HttpMcpClient;
 use label_inventory::InventoryConfig;
 use label_inventory::InventoryError;
 use label_inventory::InventoryRepository;
@@ -30,7 +34,9 @@ use label_inventory::LocationDto;
 use label_inventory::SnipeItClient;
 use label_print::CupsTransport;
 use label_print::DryRunTransport;
+use label_print::PrintError;
 use label_print::PrintJob;
+use label_print::PrintReceipt;
 use label_print::PrintTransport;
 use label_print::UsbLpTransport;
 use label_print::FALLBACK_USB_LP_DEVICE;
@@ -45,6 +51,7 @@ use label_voice::rcsp::format_hex;
 use label_voice::rcsp::generate_host_rand;
 use label_voice::rfcomm_linux::set_rfcomm_timeouts;
 use label_voice::run_rcsp_mutual_auth_with_key;
+use label_voice::AlsaPipeEndpoint;
 use label_voice::BluetoothMac;
 use label_voice::EnenceButtonEvent;
 use label_voice::RcspFrame;
@@ -52,9 +59,20 @@ use label_voice::RcspHandshakeMode;
 use label_voice::RcspStreamDecoder;
 use label_voice::VoiceError;
 
+use crate::clerk::resolve_gemini_api_key;
+use crate::clerk::ClerkConfig;
+use crate::clerk::ClerkCoordinator;
+use crate::clerk::SharedClerkStatus;
+use crate::clerk::TungsteniteLiveSessionFactory;
+use crate::cli::default_bluealsa_device;
 use crate::cli::help_banner;
 use crate::cli::parse_cli_args;
 use crate::cli::CliOptions;
+
+const RFCOMM_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const RFCOMM_POLL_TIMEOUT: Duration = Duration::from_millis(20);
+const RFCOMM_RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+const MCP_HEALTH_POLL_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Deterministic mock repository implementing [`InventoryRepository`]
 /// with sample 6-level lineage and assets for dry-run and demo execution.
@@ -133,6 +151,77 @@ impl InventoryRepository for DemoInventoryRepository {
     }
 }
 
+#[derive(Debug, Clone)]
+enum DaemonRepository {
+    SnipeIt(SnipeItClient),
+    Demo(DemoInventoryRepository),
+}
+
+impl InventoryRepository for DaemonRepository {
+    fn find_location_by_code(&self, code: &str) -> Result<LocationDto, InventoryError> {
+        match self {
+            Self::SnipeIt(client) => client.find_location_by_code(code),
+            Self::Demo(demo) => demo.find_location_by_code(code),
+        }
+    }
+
+    fn resolve_container_lineage(
+        &self,
+        container_code: &str,
+    ) -> Result<LocationPath, InventoryError> {
+        match self {
+            Self::SnipeIt(client) => client.resolve_container_lineage(container_code),
+            Self::Demo(demo) => demo.resolve_container_lineage(container_code),
+        }
+    }
+
+    fn list_assets_in_location(&self, location_id: u64) -> Result<Vec<AssetDto>, InventoryError> {
+        match self {
+            Self::SnipeIt(client) => client.list_assets_in_location(location_id),
+            Self::Demo(demo) => demo.list_assets_in_location(location_id),
+        }
+    }
+
+    fn checkout_asset_to_location(
+        &self,
+        asset_tag: &str,
+        location_id: u64,
+    ) -> Result<(), InventoryError> {
+        match self {
+            Self::SnipeIt(client) => client.checkout_asset_to_location(asset_tag, location_id),
+            Self::Demo(demo) => demo.checkout_asset_to_location(asset_tag, location_id),
+        }
+    }
+
+    fn relocate_container(
+        &self,
+        container_id: u64,
+        new_parent_id: u64,
+    ) -> Result<(), InventoryError> {
+        match self {
+            Self::SnipeIt(client) => client.relocate_container(container_id, new_parent_id),
+            Self::Demo(demo) => demo.relocate_container(container_id, new_parent_id),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum DaemonPrintTransport {
+    DryRun(DryRunTransport),
+    Usb(UsbLpTransport),
+    Cups(CupsTransport),
+}
+
+impl PrintTransport for DaemonPrintTransport {
+    fn dispatch(&self, job: &PrintJob) -> Result<PrintReceipt, PrintError> {
+        match self {
+            Self::DryRun(t) => t.dispatch(job),
+            Self::Usb(t) => t.dispatch(job),
+            Self::Cups(t) => t.dispatch(job),
+        }
+    }
+}
+
 /// Resolves the active USB character device path (`/dev/bt320-printer` or
 /// fallback `/dev/usb/lp0`).
 #[must_use]
@@ -179,10 +268,10 @@ pub(crate) fn execute_spoken_command<R: InventoryRepository, T: PrintTransport>(
             let assets = repo
                 .list_assets_in_location(loc.id())
                 .map_err(|err| format!("Asset lookup error: {err}"))?;
-            let items: Vec<String> = assets
-                .iter()
-                .map(|asset| asset.name().to_string())
-                .collect();
+            let mut items = Vec::with_capacity(assets.len());
+            for asset in &assets {
+                items.push(asset.name().to_string());
+            }
 
             let mut spec = BoxLabelSpec::new(&box_code, base_url, "box", lineage, items)
                 .map_err(|err| format!("Label specification error: {err}"))?;
@@ -368,8 +457,33 @@ fn dispatch_utterance_with_opts(opts: &CliOptions, utterance: &str) -> Result<St
     }
 }
 
+/// Builds the JSON payload returned by `GET /healthz`.
+#[must_use]
+pub(crate) fn build_healthz_json(opts: &CliOptions, status: &SharedClerkStatus) -> String {
+    let usb_path = resolve_usb_device_path(&opts.usb_device);
+    let usb_present = usb_path.exists();
+    let clerk = status.snapshot();
+    format!(
+        "{{\"status\":\"ok\",\"service\":\"label-agent\",\
+        \"board\":\"aml-s905x-cc\",\"inventory_url\":\"{}\",\
+        \"label_geometry\":\"59x102mm\",\"printer_protocol\":\"TSPL2\",\
+        \"usb_device\":\"{}\",\"usb_connected\":{},\
+        \"enence_connected\":{},\"mcp_healthy\":{},\"live_session_warm\":{}}}\n",
+        opts.inventory_base_url,
+        usb_path.display(),
+        usb_present,
+        clerk.enence_connected(),
+        clerk.mcp_healthy(),
+        clerk.live_session_warm()
+    )
+}
+
 /// Handles a single incoming HTTP connection on the daemon control socket.
-pub(crate) fn handle_http_stream(mut stream: TcpStream, opts: &CliOptions) {
+pub(crate) fn handle_http_stream_with_status(
+    mut stream: TcpStream,
+    opts: &CliOptions,
+    status: &SharedClerkStatus,
+) {
     let mut buf = [0_u8; 4096];
     let n = match stream.read(&mut buf) {
         Ok(0) | Err(_) => return,
@@ -379,17 +493,7 @@ pub(crate) fn handle_http_stream(mut stream: TcpStream, opts: &CliOptions) {
     let first_line = req.lines().next().unwrap_or("");
 
     if first_line.starts_with("GET /healthz") {
-        let usb_path = resolve_usb_device_path(&opts.usb_device);
-        let usb_present = usb_path.exists();
-        let body = format!(
-            "{{\"status\":\"ok\",\"service\":\"label-agent\",\
-            \"board\":\"aml-s905x-cc\",\"inventory_url\":\"{}\",\
-            \"label_geometry\":\"59x102mm\",\"printer_protocol\":\"TSPL2\",\
-            \"usb_device\":\"{}\",\"usb_connected\":{}}}\n",
-            opts.inventory_base_url,
-            usb_path.display(),
-            usb_present
-        );
+        let body = build_healthz_json(opts, status);
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -482,6 +586,48 @@ fn is_step2_unanswered(err: &VoiceError) -> bool {
     matches!(err, VoiceError::RcspStep2Unanswered { .. })
 }
 
+/// Connects to an Enence RFCOMM channel 2 stream and completes `handshake`,
+/// falling back to passive listening when `RcspAuth` Step 2 is unanswered.
+fn connect_enence_rfcomm(
+    mac: BluetoothMac,
+    auth_timeout: Duration,
+    handshake: &RcspHandshakeMode,
+    log_prefix: &str,
+) -> Result<File, String> {
+    let mut stream = connect_rfcomm_channel(mac, 2, auth_timeout)
+        .map_err(|err| format!("{log_prefix} RFCOMM connect failed: {err}"))?;
+
+    match handshake {
+        RcspHandshakeMode::MutualE1 { link_key, bdaddr } => {
+            let host_rand = generate_host_rand().map_err(|err| err.to_string())?;
+            match run_rcsp_mutual_auth_with_key(&mut stream, host_rand, link_key, bdaddr) {
+                Ok(()) => Ok(stream),
+                Err(ref err) if is_step2_unanswered(err) => {
+                    println!(
+                        "{log_prefix} stock RcspAuth unanswered; falling back to passive \
+                         RFCOMM listener"
+                    );
+                    drop(stream);
+                    thread::sleep(Duration::from_millis(1600));
+                    connect_rfcomm_channel(mac, 2, auth_timeout).map_err(|reconn| {
+                        format!("{log_prefix} passive reconnect failed: {reconn}")
+                    })
+                }
+                Err(err) => Err(format!("{log_prefix} RcspAuth failed: {err}")),
+            }
+        }
+        RcspHandshakeMode::CustomInit(init_bytes) => {
+            stream
+                .write_all(init_bytes)
+                .and_then(|()| stream.flush())
+                .map_err(|err| format!("{log_prefix} custom init write failed: {err}"))?;
+            Ok(stream)
+        }
+        RcspHandshakeMode::Passive => Ok(stream),
+        _ => Err("unsupported RCSP handshake mode".to_owned()),
+    }
+}
+
 /// Connects to an Enence device over RFCOMM Channel 2, runs `JieLi` `RcspAuth`,
 /// and prints every incoming post-auth RCSP frame for `timeout`.
 fn run_enence_probe(mac_str: &str, timeout: Duration) -> Result<String, String> {
@@ -495,55 +641,11 @@ fn run_enence_probe(mac_str: &str, timeout: Duration) -> Result<String, String> 
     let auth_timeout = Duration::from_secs(timeout.as_secs().clamp(3, 10));
 
     println!("[enence-probe] Connecting RFCOMM channel 2 to {mac}...");
-    let mut stream = connect_rfcomm_channel(mac, 2, auth_timeout)
-        .map_err(|err| format!("Enence probe connect failed: {err}"))?;
-    println!("[enence-probe] Connected RFCOMM channel 2.");
-
-    match handshake {
-        RcspHandshakeMode::MutualE1 { link_key, bdaddr } => {
-            let host_rand = generate_host_rand().map_err(|err| err.to_string())?;
-            println!("[enence-probe] Starting RcspAuth MutualE1...");
-            match run_rcsp_mutual_auth_with_key(&mut stream, host_rand, &link_key, &bdaddr) {
-                Ok(()) => {
-                    println!(
-                        "[enence-probe] RcspAuth mutual handshake PASSED; listening for {}s...",
-                        timeout.as_secs()
-                    );
-                }
-                Err(ref err) if is_step2_unanswered(err) => {
-                    println!(
-                        "[enence-probe] stock RcspAuth unanswered; falling back to passive \
-                         RFCOMM listener — set LABEL_AGENT_RCSP_KEY_HEX or \
-                         LABEL_AGENT_ENENCE_INIT_HEX for vendor handshake"
-                    );
-                    drop(stream);
-                    std::thread::sleep(Duration::from_millis(1600));
-                    stream = connect_rfcomm_channel(mac, 2, auth_timeout).map_err(|reconn| {
-                        format!("Enence probe passive reconnect failed: {reconn}")
-                    })?;
-                }
-                Err(err) => return Err(format!("Enence probe RcspAuth failed: {err}")),
-            }
-        }
-        RcspHandshakeMode::CustomInit(init_bytes) => {
-            println!(
-                "[enence-probe] Sending custom init ({} B): {}",
-                init_bytes.len(),
-                format_hex(&init_bytes)
-            );
-            stream
-                .write_all(&init_bytes)
-                .and_then(|()| stream.flush())
-                .map_err(|err| format!("Enence probe custom init write failed: {err}"))?;
-        }
-        RcspHandshakeMode::Passive => {
-            println!(
-                "[enence-probe] Passive RFCOMM listener mode; listening for {}s...",
-                timeout.as_secs()
-            );
-        }
-        _ => return Err("unsupported RCSP handshake mode".to_owned()),
-    }
+    let mut stream = connect_enence_rfcomm(mac, auth_timeout, &handshake, "[enence-probe]")?;
+    println!(
+        "[enence-probe] Connected RFCOMM channel 2; listening for {}s...",
+        timeout.as_secs()
+    );
 
     set_rfcomm_timeouts(&stream, Duration::from_millis(250))
         .map_err(|err| format!("Enence probe timeout setup failed: {err}"))?;
@@ -586,6 +688,171 @@ fn run_enence_probe(mac_str: &str, timeout: Duration) -> Result<String, String> 
     ))
 }
 
+fn spawn_enence_clerk_thread(
+    mac_str: &str,
+    opts: &CliOptions,
+    status: SharedClerkStatus,
+) -> Result<(), String> {
+    let mac: BluetoothMac = mac_str
+        .parse()
+        .map_err(|err| format!("Invalid --enence-mac '{mac_str}': {err}"))?;
+    let gemini_api_key = resolve_gemini_api_key()?;
+    let alsa_dev = opts
+        .alsa_device
+        .clone()
+        .unwrap_or_else(|| default_bluealsa_device(mac_str));
+
+    let audio = AlsaPipeEndpoint::new(&alsa_dev, &alsa_dev)
+        .map_err(|err| format!("Invalid ALSA device '{alsa_dev}': {err}"))?;
+    let live_factory = TungsteniteLiveSessionFactory::new(gemini_api_key);
+    let mcp = HttpMcpClient::new(&opts.mcp_url, Duration::from_secs(10))
+        .map_err(|err| format!("Invalid --mcp-url '{}': {err}", opts.mcp_url))?;
+
+    let snipeit_key = std::env::var("SNIPEIT_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let (repo, use_location_qr_url) = match snipeit_key {
+        Some(token) => {
+            let cfg =
+                InventoryConfig::new(&opts.inventory_base_url, &token, Duration::from_secs(10))
+                    .map_err(|err| format!("Inventory config error: {err}"))?;
+            (DaemonRepository::SnipeIt(SnipeItClient::new(cfg)), true)
+        }
+        None => (
+            DaemonRepository::Demo(DemoInventoryRepository::new()),
+            false,
+        ),
+    };
+
+    let usb_path = resolve_usb_device_path(&opts.usb_device);
+    let transport = if opts.print_mode == PrintMode::DryRun {
+        DaemonPrintTransport::DryRun(DryRunTransport::new())
+    } else if usb_path.exists() {
+        DaemonPrintTransport::Usb(UsbLpTransport::new(usb_path))
+    } else {
+        DaemonPrintTransport::Cups(CupsTransport::new(
+            PathBuf::from("/usr/bin/lpr"),
+            opts.printer_queue.clone(),
+        ))
+    };
+
+    let spooler = SpoolManager::new(opts.spool_dir.clone());
+    let clerk_cfg = ClerkConfig {
+        live_model: opts.live_model.clone(),
+        printer_queue: opts.printer_queue.clone(),
+        inventory_base_url: opts.inventory_base_url.clone(),
+        use_location_qr_url,
+        idle_timeout: Duration::from_secs(opts.idle_timeout_secs),
+        ..ClerkConfig::default()
+    };
+
+    let mut decoder = RcspStreamDecoder::from_env()
+        .map_err(|err| format!("Invalid button mapping configuration: {err}"))?;
+    let handshake = RcspHandshakeMode::from_env()
+        .map_err(|err| format!("Invalid RCSP handshake configuration: {err}"))?;
+
+    let mut coordinator = ClerkCoordinator::new(
+        audio,
+        live_factory,
+        mcp,
+        repo,
+        spooler,
+        transport,
+        clerk_cfg,
+    )
+    .with_status(status.clone());
+
+    thread::Builder::new()
+        .name("enence-clerk".to_owned())
+        .spawn(move || {
+            run_enence_clerk_loop(mac, &handshake, &mut decoder, &mut coordinator, &status);
+        })
+        .map_err(|err| format!("Failed to spawn enence-clerk thread: {err}"))?;
+
+    Ok(())
+}
+
+fn run_enence_clerk_loop<R: InventoryRepository, P: PrintTransport>(
+    mac: BluetoothMac,
+    handshake: &RcspHandshakeMode,
+    decoder: &mut RcspStreamDecoder,
+    coordinator: &mut ClerkCoordinator<
+        AlsaPipeEndpoint,
+        TungsteniteLiveSessionFactory,
+        HttpMcpClient,
+        R,
+        P,
+    >,
+    status: &SharedClerkStatus,
+) {
+    loop {
+        coordinator.refresh_mcp_health();
+        let mut stream =
+            match connect_enence_rfcomm(mac, RFCOMM_CONNECT_TIMEOUT, handshake, "[enence-clerk]") {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[enence-clerk] {err}; retrying...");
+                    status.mark_enence_connected(false);
+                    thread::sleep(RFCOMM_RECONNECT_BACKOFF);
+                    continue;
+                }
+            };
+
+        if let Err(err) = set_rfcomm_timeouts(&stream, RFCOMM_POLL_TIMEOUT) {
+            eprintln!("[enence-clerk] timeout config error: {err}");
+            status.mark_enence_connected(false);
+            thread::sleep(RFCOMM_RECONNECT_BACKOFF);
+            continue;
+        }
+
+        status.mark_enence_connected(true);
+        println!("[enence-clerk] Connected to Enence {mac}");
+
+        let mut buf = [0_u8; 256];
+        let mut last_mcp_check = Instant::now();
+
+        loop {
+            let now = Instant::now();
+            match stream.read(&mut buf) {
+                Ok(0) => {
+                    eprintln!("[enence-clerk] Enence RFCOMM peer disconnected.");
+                    break;
+                }
+                Ok(n) => {
+                    let events = decoder.push_bytes(&buf[..n]);
+                    for event in events {
+                        if let Err(err) = coordinator.handle_button_event(event, now) {
+                            eprintln!("[enence-clerk] button handler error: {err}");
+                        }
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) => {}
+                Err(err) => {
+                    eprintln!("[enence-clerk] RFCOMM read error: {err}");
+                    break;
+                }
+            }
+
+            if let Err(err) = coordinator.step(Duration::from_millis(10), Instant::now()) {
+                eprintln!("[enence-clerk] coordinator step error: {err}");
+            }
+
+            if last_mcp_check.elapsed() >= MCP_HEALTH_POLL_INTERVAL {
+                coordinator.refresh_mcp_health();
+                last_mcp_check = Instant::now();
+            }
+        }
+
+        coordinator.on_bluetooth_disconnected(Instant::now());
+        thread::sleep(RFCOMM_RECONNECT_BACKOFF);
+    }
+}
+
 /// Primary CLI application driver. Parses arguments and executes the requested
 /// operation or launches the daemon HTTP listener.
 ///
@@ -605,10 +872,14 @@ pub(crate) fn run_from_args(args: &[String]) -> Result<String, String> {
         dispatch_utterance_with_opts(&opts, utterance)
     } else if opts.daemon_mode {
         let _ = std::fs::create_dir_all(&opts.spool_dir);
+        let clerk_status = SharedClerkStatus::default();
+        if let Some(ref mac_str) = opts.enence_mac {
+            spawn_enence_clerk_thread(mac_str, &opts, clerk_status.clone())?;
+        }
         let listener = TcpListener::bind(&opts.listen_addr)
             .map_err(|e| format!("Failed to bind {}: {e}", opts.listen_addr))?;
         for stream in listener.incoming().flatten() {
-            handle_http_stream(stream, &opts);
+            handle_http_stream_with_status(stream, &opts, &clerk_status);
         }
         Ok("label-agent daemon stopped.".to_string())
     } else {
@@ -619,6 +890,7 @@ pub(crate) fn run_from_args(args: &[String]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clerk::ClerkRuntimeStatus;
 
     #[test]
     fn test_run_from_args_help() {
@@ -721,6 +993,44 @@ mod tests {
             assert!(tspl_text.contains("https://inventory.molinadeveloping.com/locations/6"));
         });
         let _ = std::fs::remove_dir_all(&spool_dir);
+    }
+
+    #[test]
+    fn test_healthz_includes_clerk_telemetry_and_preserves_existing_keys() {
+        let opts = CliOptions::default();
+        let shared = SharedClerkStatus::new(ClerkRuntimeStatus::new(true, false, true));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let opts_clone = opts.clone();
+        let shared_clone = shared.clone();
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept healthz");
+            handle_http_stream_with_status(stream, &opts_clone, &shared_clone);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect loopback");
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("send request");
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).expect("read response");
+        server.join().expect("server thread join");
+
+        let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("valid healthz json");
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["service"], "label-agent");
+        assert_eq!(parsed["board"], "aml-s905x-cc");
+        assert_eq!(parsed["label_geometry"], "59x102mm");
+        assert_eq!(parsed["printer_protocol"], "TSPL2");
+        assert!(parsed.get("inventory_url").is_some());
+        assert!(parsed.get("usb_device").is_some());
+        assert!(parsed.get("usb_connected").is_some());
+        assert_eq!(parsed["enence_connected"], true);
+        assert_eq!(parsed["mcp_healthy"], false);
+        assert_eq!(parsed["live_session_warm"], true);
     }
 
     struct ZeroByteStep2Stream {
