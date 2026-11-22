@@ -4,6 +4,7 @@ use crate::error::InventoryError;
 use crate::models::AssetDto;
 use crate::models::LocationDto;
 use crate::models::PaginatedResponse;
+use label_core::CoreError;
 use label_core::LocationNode;
 use label_core::LocationPath;
 use label_core::TaxonomyLevel;
@@ -276,6 +277,67 @@ impl SnipeItClient {
     }
 }
 
+/// Selects the location whose name matches `code` case-insensitively after
+/// trimming, with no prefix or first-element fallback.
+#[must_use]
+pub(crate) fn select_exact_location_match(rows: &[LocationDto], code: &str) -> Option<LocationDto> {
+    let target = code.trim();
+    if target.is_empty() {
+        return None;
+    }
+    rows.iter()
+        .find(|loc| loc.name().eq_ignore_ascii_case(target))
+        .cloned()
+}
+
+/// Maps an ancestor-to-container location chain (`1..=6` nodes) onto
+/// [`TaxonomyLevel`]s, skipping `Floor` for 5-node lineages.
+fn map_chain_to_nodes(chain: Vec<LocationDto>) -> Result<Vec<LocationNode>, InventoryError> {
+    let levels: &[TaxonomyLevel] = match chain.len() {
+        1 => &[TaxonomyLevel::ContainerBox],
+        2 => &[TaxonomyLevel::Building, TaxonomyLevel::ContainerBox],
+        3 => &[
+            TaxonomyLevel::Building,
+            TaxonomyLevel::Floor,
+            TaxonomyLevel::ContainerBox,
+        ],
+        4 => &[
+            TaxonomyLevel::Building,
+            TaxonomyLevel::Floor,
+            TaxonomyLevel::Room,
+            TaxonomyLevel::ContainerBox,
+        ],
+        5 => &[
+            TaxonomyLevel::Building,
+            TaxonomyLevel::Room,
+            TaxonomyLevel::Furniture,
+            TaxonomyLevel::SubDivision,
+            TaxonomyLevel::ContainerBox,
+        ],
+        6 => &[
+            TaxonomyLevel::Building,
+            TaxonomyLevel::Floor,
+            TaxonomyLevel::Room,
+            TaxonomyLevel::Furniture,
+            TaxonomyLevel::SubDivision,
+            TaxonomyLevel::ContainerBox,
+        ],
+        other => {
+            return Err(CoreError::InvalidContainerDepth {
+                expected: 6,
+                actual: other,
+            }
+            .into());
+        }
+    };
+
+    Ok(chain
+        .into_iter()
+        .zip(levels.iter().copied())
+        .map(|(loc, level)| LocationNode::new(loc.id(), loc.name(), loc.parent_id(), level))
+        .collect())
+}
+
 impl InventoryRepository for SnipeItClient {
     fn find_location_by_code(&self, code: &str) -> Result<LocationDto, InventoryError> {
         let url = self
@@ -295,15 +357,11 @@ impl InventoryRepository for SnipeItClient {
                         .map_err(|err| InventoryError::Deserialization {
                             message: err.to_string(),
                         })?;
-                paginated
-                    .rows()
-                    .iter()
-                    .find(|loc| loc.name() == code)
-                    .cloned()
-                    .or_else(|| paginated.rows().first().cloned())
-                    .ok_or_else(|| InventoryError::NotFound {
+                select_exact_location_match(paginated.rows(), code).ok_or_else(|| {
+                    InventoryError::NotFound {
                         resource: format!("Location with code '{code}'"),
-                    })
+                    }
+                })
             }
             Err(ureq::Error::Status(status, _)) => Err(Self::map_http_status(
                 status,
@@ -333,50 +391,58 @@ impl InventoryRepository for SnipeItClient {
 
         chain.reverse();
 
-        let mut nodes = Vec::with_capacity(chain.len());
-        for (index, loc) in chain.into_iter().enumerate() {
-            let depth = (index + 1) as u8;
-            let level = TaxonomyLevel::from_depth(depth)?;
-            nodes.push(LocationNode::new(
-                loc.id(),
-                loc.name(),
-                loc.parent_id(),
-                level,
-            ));
-        }
-
+        let nodes = map_chain_to_nodes(chain)?;
         let path = LocationPath::from_container_lineage(nodes)?;
         Ok(path)
     }
 
     fn list_assets_in_location(&self, location_id: u64) -> Result<Vec<AssetDto>, InventoryError> {
-        let url = self
-            .config
-            .endpoint_url(&format!("hardware?location_id={location_id}"));
-        let res = self
-            .agent
-            .get(&url)
-            .set("Authorization", &self.config.bearer_header())
-            .set("Accept", "application/json")
-            .call();
+        const PAGE_LIMIT: usize = 500;
+        let mut collected = Vec::new();
+        let mut offset = 0usize;
 
-        match res {
-            Ok(resp) => {
-                let paginated: PaginatedResponse<AssetDto> =
-                    resp.into_json()
-                        .map_err(|err| InventoryError::Deserialization {
-                            message: err.to_string(),
-                        })?;
-                Ok(paginated.rows().to_vec())
+        loop {
+            let url = self.config.endpoint_url(&format!(
+                "hardware?location_id={location_id}&limit={PAGE_LIMIT}&offset={offset}"
+            ));
+            let res = self
+                .agent
+                .get(&url)
+                .set("Authorization", &self.config.bearer_header())
+                .set("Accept", "application/json")
+                .call();
+
+            let paginated: PaginatedResponse<AssetDto> = match res {
+                Ok(resp) => resp
+                    .into_json()
+                    .map_err(|err| InventoryError::Deserialization {
+                        message: err.to_string(),
+                    })?,
+                Err(ureq::Error::Status(status, _)) => {
+                    return Err(Self::map_http_status(
+                        status,
+                        &format!("hardware?location_id={location_id}"),
+                    ));
+                }
+                Err(ureq::Error::Transport(err)) => {
+                    return Err(InventoryError::HttpTransport {
+                        message: err.to_string(),
+                    });
+                }
+            };
+
+            let rows = paginated.rows();
+            if rows.is_empty() {
+                break;
             }
-            Err(ureq::Error::Status(status, _)) => Err(Self::map_http_status(
-                status,
-                &format!("hardware?location_id={location_id}"),
-            )),
-            Err(ureq::Error::Transport(err)) => Err(InventoryError::HttpTransport {
-                message: err.to_string(),
-            }),
+            offset += rows.len();
+            collected.extend_from_slice(rows);
+            if collected.len() >= paginated.total() {
+                break;
+            }
         }
+
+        Ok(collected)
     }
 
     fn checkout_asset_to_location(
@@ -569,5 +635,58 @@ mod tests {
         .expect("valid config");
         let client = SnipeItClient::new(config.clone());
         assert_eq!(client.config(), &config);
+    }
+
+    #[test]
+    fn test_select_exact_location_match_rejects_prefix_collision() {
+        let rows = vec![
+            LocationDto::new(10, "BOX-10".to_owned(), Some(4)),
+            LocationDto::new(11, "BOX-11".to_owned(), Some(4)),
+        ];
+        assert_eq!(select_exact_location_match(&rows, "BOX-1"), None);
+        assert_eq!(
+            select_exact_location_match(&rows, "box-10").map(|d| d.id()),
+            Some(10)
+        );
+    }
+
+    #[test]
+    fn test_map_chain_to_nodes_flexible_depths() {
+        let five_nodes = vec![
+            LocationDto::new(1, "Main House".to_owned(), None),
+            LocationDto::new(2, "Garage".to_owned(), Some(1)),
+            LocationDto::new(3, "Unit A".to_owned(), Some(2)),
+            LocationDto::new(4, "Shelf 2".to_owned(), Some(3)),
+            LocationDto::new(5, "BOX-042".to_owned(), Some(4)),
+        ];
+        let mapped_five = map_chain_to_nodes(five_nodes).expect("5-node chain must map");
+        let levels_five: Vec<TaxonomyLevel> = mapped_five.iter().map(LocationNode::level).collect();
+        assert_eq!(
+            levels_five,
+            vec![
+                TaxonomyLevel::Building,
+                TaxonomyLevel::Room,
+                TaxonomyLevel::Furniture,
+                TaxonomyLevel::SubDivision,
+                TaxonomyLevel::ContainerBox,
+            ]
+        );
+
+        let three_nodes = vec![
+            LocationDto::new(1, "HQ".to_owned(), None),
+            LocationDto::new(2, "Floor 1".to_owned(), Some(1)),
+            LocationDto::new(3, "BOX-1".to_owned(), Some(2)),
+        ];
+        let mapped_three = map_chain_to_nodes(three_nodes).expect("3-node chain must map");
+        let levels_three: Vec<TaxonomyLevel> =
+            mapped_three.iter().map(LocationNode::level).collect();
+        assert_eq!(
+            levels_three,
+            vec![
+                TaxonomyLevel::Building,
+                TaxonomyLevel::Floor,
+                TaxonomyLevel::ContainerBox,
+            ]
+        );
     }
 }

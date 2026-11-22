@@ -149,6 +149,7 @@ pub(crate) fn execute_spoken_command<R: InventoryRepository, T: PrintTransport>(
     transport: &T,
     queue_name: &str,
     base_url: &str,
+    use_location_qr_url: bool,
 ) -> Result<String, String> {
     let intent =
         parse_spoken_command(utterance).map_err(|err| format!("Voice parsing failed: {err}"))?;
@@ -169,8 +170,11 @@ pub(crate) fn execute_spoken_command<R: InventoryRepository, T: PrintTransport>(
                 .map(|asset| asset.name().to_string())
                 .collect();
 
-            let spec = BoxLabelSpec::new(&box_code, base_url, "box", lineage, items)
+            let mut spec = BoxLabelSpec::new(&box_code, base_url, "box", lineage, items)
                 .map_err(|err| format!("Label specification error: {err}"))?;
+            if use_location_qr_url {
+                spec = spec.with_location_id(loc.id());
+            }
 
             let (ext, bytes) = match format {
                 LabelFormat::Bt320Tspl => (
@@ -283,6 +287,7 @@ fn dispatch_utterance_with_opts(opts: &CliOptions, utterance: &str) -> Result<St
                 &transport,
                 &opts.printer_queue,
                 &opts.inventory_base_url,
+                false,
             )
         }
         (PrintMode::ExecutePrint, Some(token)) => {
@@ -302,6 +307,7 @@ fn dispatch_utterance_with_opts(opts: &CliOptions, utterance: &str) -> Result<St
                     &transport,
                     &opts.printer_queue,
                     &opts.inventory_base_url,
+                    true,
                 )
             } else {
                 let transport =
@@ -313,6 +319,7 @@ fn dispatch_utterance_with_opts(opts: &CliOptions, utterance: &str) -> Result<St
                     &transport,
                     &opts.printer_queue,
                     &opts.inventory_base_url,
+                    true,
                 )
             }
         }
@@ -327,6 +334,7 @@ fn dispatch_utterance_with_opts(opts: &CliOptions, utterance: &str) -> Result<St
                     &transport,
                     &opts.printer_queue,
                     &opts.inventory_base_url,
+                    false,
                 )
             } else {
                 let transport =
@@ -338,6 +346,7 @@ fn dispatch_utterance_with_opts(opts: &CliOptions, utterance: &str) -> Result<St
                     &transport,
                     &opts.printer_queue,
                     &opts.inventory_base_url,
+                    false,
                 )
             }
         }
@@ -530,5 +539,35 @@ mod tests {
             extract_command_field(json).as_deref(),
             Some("print tspl label for BOX-042")
         );
+    }
+
+    #[test]
+    fn test_execute_spoken_command_uses_location_id_qr_when_enabled() {
+        let repo = DemoInventoryRepository::new();
+        let spool_dir = std::env::temp_dir().join("label_agent_task1_loc_qr_test");
+        let _ = std::fs::remove_dir_all(&spool_dir);
+        let spooler = SpoolManager::new(spool_dir.clone());
+        let transport = DryRunTransport::new();
+
+        let summary = execute_spoken_command(
+            "print tspl label for BOX-042",
+            &repo,
+            &spooler,
+            &transport,
+            "bt320",
+            "https://inventory.molinadeveloping.com",
+            true,
+        )
+        .expect("tspl print with location QR should succeed");
+        assert!(summary.contains("Printed box label for BOX-042 (tspl)"));
+
+        transport.with_jobs(|jobs| {
+            assert_eq!(jobs.len(), 1);
+            let tspl_bytes =
+                std::fs::read(jobs[0].artifact_path()).expect("spooled TSPL artifact readable");
+            let tspl_text = String::from_utf8_lossy(&tspl_bytes);
+            assert!(tspl_text.contains("https://inventory.molinadeveloping.com/locations/6"));
+        });
+        let _ = std::fs::remove_dir_all(&spool_dir);
     }
 }

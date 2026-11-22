@@ -161,6 +161,8 @@ pub struct BoxLabelSpec {
     location_path: LocationPath,
     items: Vec<String>,
     geometry: PageGeometry,
+    #[serde(default)]
+    location_id: Option<u64>,
 }
 
 impl BoxLabelSpec {
@@ -191,6 +193,7 @@ impl BoxLabelSpec {
             location_path,
             items,
             geometry: PageGeometry::dymo_30256(),
+            location_id: None,
         })
     }
 
@@ -198,6 +201,13 @@ impl BoxLabelSpec {
     #[must_use]
     pub fn with_geometry(mut self, geometry: PageGeometry) -> Self {
         self.geometry = geometry;
+        self
+    }
+
+    /// Sets the Snipe-IT numeric location identifier for QR URL resolution.
+    #[must_use]
+    pub const fn with_location_id(mut self, location_id: u64) -> Self {
+        self.location_id = Some(location_id);
         self
     }
 
@@ -219,7 +229,7 @@ impl BoxLabelSpec {
         &self.category_icon
     }
 
-    /// Returns the verified 6-level taxonomy hierarchy for this box.
+    /// Returns the verified taxonomy hierarchy (`1..=6` levels) for this box.
     #[must_use]
     pub fn location_path(&self) -> &LocationPath {
         &self.location_path
@@ -237,10 +247,20 @@ impl BoxLabelSpec {
         self.geometry
     }
 
+    /// Returns the optional Snipe-IT numeric location identifier.
+    #[must_use]
+    pub const fn location_id(&self) -> Option<u64> {
+        self.location_id
+    }
+
     /// Computes the full URL encoded into the box's QR code.
     #[must_use]
     pub fn qr_payload_url(&self) -> String {
-        format!("{}/{}", self.base_url.trim_end_matches('/'), self.label_id)
+        let base = self.base_url.trim_end_matches('/');
+        match self.location_id {
+            Some(id) => format!("{base}/locations/{id}"),
+            None => format!("{base}/{}", self.label_id),
+        }
     }
 }
 
@@ -439,5 +459,22 @@ mod tests {
             AssetLabelSpec::new("AST-1", "Oscilloscope", None, "Rigol", ""),
             Err(CoreError::EmptyBaseUrl)
         ));
+    }
+
+    #[test]
+    fn test_box_label_spec_qr_url_uses_location_id_when_present() {
+        let spec = BoxLabelSpec::new(
+            "BOX-042",
+            "https://inventory.molinadeveloping.com",
+            "box",
+            make_test_location_path(),
+            vec![],
+        )
+        .expect("valid spec")
+        .with_location_id(42);
+        assert_eq!(
+            spec.qr_payload_url(),
+            "https://inventory.molinadeveloping.com/locations/42"
+        );
     }
 }

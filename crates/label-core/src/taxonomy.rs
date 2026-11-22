@@ -132,7 +132,7 @@ impl LocationNode {
     }
 }
 
-/// A verified 6-level hierarchical path from Building down to `ContainerBox`.
+/// A verified hierarchical path (`1..=6` levels) terminating at `ContainerBox`.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocationPath {
@@ -140,26 +140,36 @@ pub struct LocationPath {
 }
 
 impl LocationPath {
-    /// Constructs a verified 6-level location path from a container's lineage.
+    /// Constructs a verified location path (`1..=6` levels) from a container's
+    /// lineage.
     ///
     /// # Errors
     ///
-    /// - Returns [`CoreError::InvalidContainerDepth`] if `nodes.len() != 6`.
-    /// - Returns [`CoreError::InvalidTaxonomyDepth`] if the nodes do not match
-    ///   levels 1 through 6 in strict sequential order.
+    /// - Returns [`CoreError::InvalidContainerDepth`] if `nodes` is empty or
+    ///   exceeds 6 levels.
+    /// - Returns [`CoreError::InvalidTaxonomyDepth`] if the final node is not
+    ///   [`TaxonomyLevel::ContainerBox`] or ancestor depths do not strictly
+    ///   increase.
     pub fn from_container_lineage(nodes: Vec<LocationNode>) -> Result<Self, CoreError> {
-        if nodes.len() != 6 {
+        if nodes.is_empty() || nodes.len() > 6 {
             return Err(CoreError::InvalidContainerDepth {
                 expected: 6,
                 actual: nodes.len(),
             });
         }
 
-        for (index, node) in nodes.iter().enumerate() {
-            let expected_depth = (index + 1) as u8;
-            if node.level().depth() != expected_depth {
+        if let Some(last) = nodes.last() {
+            if !last.level().is_container_box() {
                 return Err(CoreError::InvalidTaxonomyDepth {
-                    depth: node.level().depth(),
+                    depth: last.level().depth(),
+                });
+            }
+        }
+
+        for pair in nodes.windows(2) {
+            if pair[0].level().depth() >= pair[1].level().depth() {
+                return Err(CoreError::InvalidTaxonomyDepth {
+                    depth: pair[1].level().depth(),
                 });
             }
         }
@@ -167,7 +177,7 @@ impl LocationPath {
         Ok(Self { nodes })
     }
 
-    /// Returns the slice of 6 location nodes comprising this path.
+    /// Returns the slice of location nodes comprising this path.
     #[must_use]
     pub fn nodes(&self) -> &[LocationNode] {
         &self.nodes
@@ -280,17 +290,21 @@ mod tests {
 
     #[test]
     fn test_location_path_invalid_length() {
-        let mut short_lineage = sample_lineage();
-        short_lineage.pop();
-        let err =
-            LocationPath::from_container_lineage(short_lineage).expect_err("5 nodes must fail");
+        let empty_err =
+            LocationPath::from_container_lineage(Vec::new()).expect_err("0 nodes must fail");
         assert_eq!(
-            err,
+            empty_err,
             CoreError::InvalidContainerDepth {
                 expected: 6,
-                actual: 5,
+                actual: 0,
             }
         );
+
+        let mut short_lineage = sample_lineage();
+        short_lineage.pop();
+        let non_box_err = LocationPath::from_container_lineage(short_lineage)
+            .expect_err("non-ContainerBox terminal node must fail");
+        assert_eq!(non_box_err, CoreError::InvalidTaxonomyDepth { depth: 5 });
 
         let mut long_lineage = sample_lineage();
         long_lineage.push(LocationNode::new(
@@ -318,5 +332,22 @@ mod tests {
         let err = LocationPath::from_container_lineage(out_of_order)
             .expect_err("out of order levels must fail");
         assert_eq!(err, CoreError::InvalidTaxonomyDepth { depth: 3 });
+    }
+
+    #[test]
+    fn test_location_path_accepts_five_level_lineage_without_floor() {
+        let nodes = vec![
+            LocationNode::new(1, "Main House", None, TaxonomyLevel::Building),
+            LocationNode::new(2, "Garage", Some(1), TaxonomyLevel::Room),
+            LocationNode::new(3, "Unit A", Some(2), TaxonomyLevel::Furniture),
+            LocationNode::new(4, "Shelf 2", Some(3), TaxonomyLevel::SubDivision),
+            LocationNode::new(5, "BOX-042", Some(4), TaxonomyLevel::ContainerBox),
+        ];
+        let path = LocationPath::from_container_lineage(nodes).expect("5-level box path valid");
+        assert_eq!(
+            path.breadcrumb(),
+            "Main House > Garage > Unit A > Shelf 2 > BOX-042"
+        );
+        assert_eq!(path.container_code(), "BOX-042");
     }
 }
