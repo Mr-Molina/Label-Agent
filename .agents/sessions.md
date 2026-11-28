@@ -2,6 +2,14 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block. When an agent wakes up, it reads the top entry. When it sleeps, it writes the top entry.
 
+## 2026-11-28 15:37 | Antigravity (IDE) | [Label-Agent] Two-Button MUAMA Enence + Gemini 3.8 Live + snipeit-mcp Standalone Inventory Clerk
+**Scope**: Implemented and verified two-button MUAMA Enence Bluetooth RCSP/SCO + Gemini 3.8 Live + snipeit-mcp v2.0.0 inventory and BT320 TSPL2 label clerk across all 6 workspace crates, provisioned sbc-lepotato (10.0.0.68), and merged to main.
+- **Key Outcomes**:
+  - Implemented 1..=6 Snipe-IT location lineage, /locations/<id> QR URLs, JieLi SAFER+/E1 RCSP decoder, bluealsa 16/24 kHz SCO audio + earcons, Gemini 3.8 Live WebSocket client, Streamable HTTP snipeit-mcp client, and ClerkCoordinator (164/164 tests, 0 clippy/GRS issues).
+  - Provisioned sbc-lepotato (10.0.0.68) with bluez 5.82-1.1, bluez-alsa-utils 4.3.1-3 (bluealsa active), aarch64 snipeit-mcp and label-agent binaries (label-agent active at 444 KiB RAM, :8090/healthz 200 OK), and migrated 04:7F:0E:01:21:B3/84:82:51:0D:10:0A bond with [General] Trusted=true.
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: Deferred physical cutover on 10.0.0.68: populate SNIPEIT_API_KEY + GEMINI_API_KEY in /etc/label-agent/label-agent.env (0600) and SNIPEIT_API_KEY in /etc/snipeit-mcp.env (0600), move UGREEN BT6.0 Adapter (33fa:0012) to 10.0.0.68, power on BT320 + Enence, and restart bluetooth/bluealsa/snipeit-mcp/label-agent services per deploy/lepotato-prep-checklist.md.
+
 ## 2026-11-22 18:09 | Antigravity Orchestrator | [Label-Agent] Two-Button `MUAMA Enence` (`84:82:51:0D:10:0A`) + `Gemini 3.8 Live` + `snipeit-mcp` v2.0.0 Standalone Inventory & Label Clerk (`main` @ `0572ff30`, `sbc-lepotato` `10.0.0.68`)
 **Agent**: Antigravity Orchestrator & Subagent-Driven Development Swarm (Tasks 1–7 + Whole-Branch Final Review)
 **Host OS**: Linux (`x86_64` workstation cross-compiling `aarch64-unknown-linux-gnu` for `sbc-lepotato` / `10.0.0.68`)
